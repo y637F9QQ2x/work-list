@@ -1,0 +1,15 @@
+# Work List is a Binary Ninja plugin, not an installable Python distribution.
+# This file only configures the development tools.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--import-mode=importlib -q"
+
+[tool.coverage.run]
+source = ["work_list"]
+branch = true
+
+[tool.coverage.report]
+include = ["work_list/core/*"]
+fail_under = 90
+show_missing = true

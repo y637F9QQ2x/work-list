@@ -1,0 +1,360 @@
+"""The per-item storage layout, collaboration merges, migration and backup descriptions."""
+
+from __future__ import annotations
+
+import copy
+import json
+
+import pytest
+
+import binaryninja as bn
+from _support import Clock, Ids, make_item
+from work_list import bn_adapter as adapter
+from work_list.core.layout import encode_index, encode_item
+from work_list.core.store import WorkListStore, encode_document
+
+ITEM = adapter.ITEM_METADATA_PREFIX
+
+
+def _store(*items):
+    return WorkListStore(items, clock=Clock(), id_factory=Ids())
+
+
+def _writes_since(view, count):
+    return view.metadata_writes[count:]
+
+
+def _ids(view):
+    return adapter.load_store(view)[0].ids()
+
+
+class TestOneValuePerItem:
+    def test_a_change_rewrites_one_item(self, view):
+        store = _store(*[make_item(f"i{n}", f"Item {n}") for n in range(50)])
+        adapter.save_store(view, store)
+        before = len(view.metadata_writes)
+        store.update("i7", title="Edited")
+        adapter.save_store(view, store)
+        assert _writes_since(view, before) == [ITEM + "i7", adapter.REVISION_METADATA_KEY]
+        assert adapter.load_store(view)[0].get("i7").title == "Edited"
+
+    def test_adding_and_deleting(self, view):
+        store = _store(make_item("a"), make_item("b"))
+        adapter.save_store(view, store)
+        before = len(view.metadata_writes)
+        store.delete("a")
+        store.create("New", item_id="n")
+        adapter.save_store(view, store)
+        assert _writes_since(view, before) == [ITEM + "n", adapter.INDEX_METADATA_KEY, adapter.REVISION_METADATA_KEY]
+        assert ITEM + "a" not in view.metadata_store and _ids(view) == ["b", "n"]
+
+    def test_a_save_without_changes_writes_nothing(self, view):
+        store = _store(make_item("a"))
+        adapter.save_store(view, store)
+        token = adapter.revision_token(view)
+        before = len(view.metadata_writes)
+        adapter.save_store(view, store)
+        assert len(view.metadata_writes) == before and adapter.revision_token(view) == token
+        empty = bn.FakeBinaryView(b"")
+        adapter.save_store(empty, _store())  # an empty list still gets an index and a token
+        assert json.loads(empty.metadata_store[adapter.INDEX_METADATA_KEY])["ids"] == []
+        assert adapter.revision_token(empty) is not None
+
+    def test_order_is_kept(self, view):
+        adapter.save_store(view, _store(make_item("c"), make_item("a"), make_item("b")))
+        assert _ids(view) == ["c", "a", "b"]
+
+
+class TestCollaboration:
+    """Binary Ninja merges collaboration snapshots key by key; edits of different items combine."""
+
+    @staticmethod
+    def _merge(base, mine, theirs):
+        """A key-by-key merge: a key changed on one side takes that side; on both sides, theirs wins."""
+        merged = {}
+        for key in set(base) | set(mine) | set(theirs):
+            values = [side.get(key, None) for side in (base, mine, theirs)]
+            original, local, remote = values
+            if local == remote:
+                result = local
+            elif local == original:
+                result = remote
+            elif remote == original:
+                result = local
+            else:
+                result = remote  # a real conflict on this key: one side wins
+            if result is not None:
+                merged[key] = result
+        return merged
+
+    def test_two_analysts_add_and_edit_different_items(self, view):
+        adapter.save_store(view, _store(make_item("shared", "Shared"), make_item("edited", "Edit me")))
+        base = copy.deepcopy(view.metadata_store)
+        other = bn.FakeBinaryView(b"", file=bn.FakeFileMetadata("b.bndb"), start=0x400000)
+        other.metadata_store = copy.deepcopy(base)
+        mine = adapter.load_store(view)[0]
+        mine.create("Added by A", item_id="from_a")
+        adapter.save_store(view, mine)
+        theirs = adapter.load_store(other)[0]
+        theirs.create("Added by B", item_id="from_b")
+        theirs.update("edited", title="Edited by B")
+        theirs.delete("shared")
+        adapter.save_store(other, theirs)
+        view.metadata_store = self._merge(base, view.metadata_store, other.metadata_store)
+        merged, report = adapter.load_store(view)
+        # The index conflicted (B's won), but A's item is still there: the item values decide.
+        assert sorted(merged.ids()) == ["edited", "from_a", "from_b"]
+        assert merged.ids()[-1] == "from_a" and merged.get("edited").title == "Edited by B"
+        assert report.problem is None
+        adapter.save_store(view, merged)  # the next save repairs the index
+        assert json.loads(view.metadata_store[adapter.INDEX_METADATA_KEY])["ids"] == merged.ids()
+
+    def test_values_are_found_without_key_enumeration(self, view, monkeypatch):
+        adapter.save_store(view, _store(make_item("a"), make_item("b")))
+        view.handle = None  # no native key listing either
+        monkeypatch.setattr(bn.FakeBinaryView, "metadata", property(lambda self: (_ for _ in ()).throw(RuntimeError("x"))))
+        assert _ids(view) == ["a", "b"]  # the index names them
+        monkeypatch.setattr(bn.FakeBinaryView, "metadata", property(lambda self: None))
+        assert _ids(view) == ["a", "b"]
+        view.store_metadata(adapter.INDEX_METADATA_KEY, "garbage")
+        assert _ids(view) == []  # nothing names the items any more
+        view.store_metadata(adapter.INDEX_METADATA_KEY, encode_index(["a", "missing"]))
+        assert _ids(view) == ["a"]
+
+
+class TestKeyListing:
+    """Loads and saves list the metadata keys without converting the other values."""
+
+    @staticmethod
+    def _crowded(view):
+        """A list of three items with a lost index entry, next to backups, exports and foreign data."""
+        adapter.save_store(view, _store(make_item("a"), make_item("b"), make_item("c")))
+        view.store_metadata(adapter.INDEX_METADATA_KEY, encode_index(["a", "b"]))  # "c" lost (a merge)
+        big = "x" * 100_000
+        for key in adapter.BACKUP_KEYS:
+            view.store_metadata(key, big + key)
+        view.store_metadata(adapter.EXPORT_METADATA_PREFIX + "r1", big)
+        view.store_metadata("other.plugin.blob", big)
+        view.metadata_queries.clear()
+        view.full_metadata_reads = view.key_listings = 0
+
+    def test_load_and_save_read_only_the_work_list_values(self, view):
+        self._crowded(view)
+        store, report = adapter.load_store(view)
+        assert store.ids() == ["a", "b", "c"] and report.problem is None
+        store.update("b", title="Edited")
+        adapter.save_store(view, store)
+        assert adapter.load_store(view)[0].get("b").title == "Edited"
+        assert view.full_metadata_reads == 0 and view.key_listings == 3
+        read = set(view.metadata_queries)
+        assert {ITEM + "a", ITEM + "b", ITEM + "c", adapter.INDEX_METADATA_KEY} <= read
+        assert not read & set(adapter.BACKUP_KEYS)
+        assert adapter.EXPORT_METADATA_PREFIX + "r1" not in read and "other.plugin.blob" not in read
+
+    def test_a_value_removed_while_listing_is_skipped(self, view, monkeypatch):
+        self._crowded(view)
+        listed = list(view.metadata_store) + [ITEM + "gone"]
+        monkeypatch.setattr(adapter, "_metadata_keys", lambda bv: listed)
+        assert _ids(view) == ["a", "b", "c"]
+
+    @pytest.mark.parametrize("breakage", ["no handle", "raising handle", "no store", "not a dict", "no module", "raises"])
+    def test_without_a_native_listing_every_value_is_read(self, view, monkeypatch, breakage):
+        import sys
+
+        from binaryninja import _binaryninjacore as core
+        from binaryninja import metadata
+
+        self._crowded(view)
+        if breakage == "no handle":
+            view.handle = None
+        elif breakage == "raising handle":
+            monkeypatch.setattr(bn.FakeBinaryView, "handle", property(lambda self: (_ for _ in ()).throw(RuntimeError("x"))), raising=False)
+            del view.__dict__["handle"]
+        elif breakage == "no store":
+            monkeypatch.setattr(core, "BNBinaryViewGetMetadata", lambda handle: None)
+        elif breakage == "not a dict":
+            monkeypatch.setattr(core, "BNBinaryViewGetMetadata", lambda handle: core.FakeMetadataHandle(["a"]))
+        elif breakage == "no module":
+            monkeypatch.setitem(sys.modules, "binaryninja.metadata", None)
+        else:
+            monkeypatch.setattr(metadata.Metadata, "__iter__", lambda self: (_ for _ in ()).throw(RuntimeError("x")))
+        assert _ids(view) == ["a", "b", "c"]  # the lost entry is still found
+        assert view.full_metadata_reads == 1
+
+
+class TestUnreadableValues:
+    def test_unreadable_items_stay_where_they_are(self, view):
+        adapter.save_store(view, _store(make_item("ok", "Fine"), make_item("bad", "Bad")))
+        view.store_metadata(ITEM + "bad", "{broken")
+        view.store_metadata(ITEM + "future", json.dumps({"format": "work-list-item", "schema": 3, "item": {}}))
+        store, report = adapter.load_store(view)
+        assert store.ids() == ["ok"] and report.result.skipped == 2 and report.first and report.backed_up
+        assert report.kept_in_place and "They are kept unchanged in the database" in report.problem
+        assert bn.log.find("warn", "2 stored work items cannot be read (1 written by a newer Work List)")
+        assert bn.log.find("warn", "stored work item 'bad' skipped: invalid JSON")
+        ((_, backup, info),) = adapter.describe_backups(view)
+        assert info.origin == adapter.ORIGIN_UNREADABLE and info.saved.endswith("Z")
+        assert adapter.read_stored(view, backup).skipped == 2  # the backup keeps their data
+        assert "{broken" in backup
+        count = len(bn.log.messages)
+        _, again = adapter.load_store(view)
+        assert not again.first and len(bn.log.messages) == count  # reported once
+        store.delete("ok")
+        store.create("Other", item_id="other")
+        adapter.save_store(view, store)
+        assert view.metadata_store[ITEM + "bad"] == "{broken" and ITEM + "future" in view.metadata_store
+        assert len(adapter.list_backups(view)) == 1  # the same unreadable values: no second backup
+        _, after = adapter.load_store(view)
+        assert not after.first
+
+    def test_unreadable_index(self, view):
+        adapter.save_store(view, _store(make_item("b", created="2026-02-01T00:00:00Z"), make_item("a")))
+        view.store_metadata(adapter.INDEX_METADATA_KEY, "not an index")
+        store, report = adapter.load_store(view)
+        assert store.ids() == ["a", "b"]  # oldest first
+        assert bn.log.find("warn", "the stored item order cannot be read")
+        assert report.result.skipped == 0 and report.problem is None
+        adapter.save_store(view, store)
+        assert json.loads(view.metadata_store[adapter.INDEX_METADATA_KEY])["ids"] == ["a", "b"]
+
+    def test_index_of_a_newer_version(self, view):
+        adapter.save_store(view, _store(make_item("a")))
+        newer = json.dumps({"format": "work-list-index", "schema": 3, "ids": ["a"]})
+        view.store_metadata(adapter.INDEX_METADATA_KEY, newer)
+        view.store_metadata(adapter.REVISION_METADATA_KEY, "written by the newer version")
+        with pytest.raises(adapter.AdapterError, match="newer version of Work List"):
+            adapter.save_store(view, _store(make_item("mine")))  # refused even before a load
+        store, report = adapter.load_store(view)
+        assert len(store) == 0 and report.read_only and report.problem is None
+        assert bn.log.find("error", "it is left unchanged")
+        with pytest.raises(adapter.AdapterError):
+            adapter.save_store(view, _store(make_item("mine")))
+        assert view.metadata_store[adapter.INDEX_METADATA_KEY] == newer and adapter.peek(view) is None
+        assert adapter.list_backups(view) == []  # nothing is replaced, so nothing is backed up
+
+    def test_unreadable_values_that_cannot_be_backed_up(self, view, monkeypatch):
+        view.store_metadata(ITEM + "bad", "{broken")
+        monkeypatch.setattr(adapter, "backup_document", lambda *a: (_ for _ in ()).throw(adapter.WorkListError("too big")))
+        _, report = adapter.load_store(view)
+        assert not report.backed_up and bn.log.find("error", "could not back up the stored work items")
+
+
+class TestMigration:
+    def test_a_document_is_converted_with_the_next_change(self, view):
+        document = encode_document([make_item("a", addr=0x400110), make_item("b")], image_base=0x400000)
+        view.store_metadata(adapter.METADATA_KEY, document)
+        store, _ = adapter.load_store(view)
+        assert store.ids() == ["a", "b"] and adapter.METADATA_KEY in view.metadata_store  # reading changes nothing
+        store.update("b", title="changed")
+        adapter.save_store(view, store)
+        assert adapter.METADATA_KEY not in view.metadata_store
+        assert {key for key in view.metadata_store if key.startswith(ITEM)} == {ITEM + "a", ITEM + "b"}
+        ((_, backup, info),) = adapter.describe_backups(view)
+        assert backup == document and info.origin == adapter.ORIGIN_UPGRADE
+        again, _ = adapter.load_store(view)
+        assert again.ids() == ["a", "b"] and again.get("a").addr == 0x400110
+
+    def test_a_document_of_a_newer_version_is_never_converted(self, view):
+        newer = json.dumps({"format": "work-list", "schema": 4, "items": []})
+        view.store_metadata(adapter.METADATA_KEY, newer)
+        with pytest.raises(adapter.AdapterError, match="newer version"):
+            adapter.save_store(view, _store(make_item("mine")))  # even without a load first
+        assert view.metadata_store[adapter.METADATA_KEY] == newer and ITEM + "mine" not in view.metadata_store
+
+    def test_an_unreadable_document_is_backed_up_when_converted(self, view):
+        view.store_metadata(adapter.METADATA_KEY, "{garbage")
+        adapter.save_store(view, _store(make_item("new")))  # without a load first
+        assert adapter.METADATA_KEY not in view.metadata_store and _ids(view) == ["new"]
+        ((_, backup, info),) = adapter.describe_backups(view)
+        assert backup == "{garbage" and info.origin == adapter.ORIGIN_UPGRADE
+
+    def test_a_document_next_to_the_items(self, view):
+        adapter.save_store(view, _store(make_item("current")))
+        older = encode_document([make_item("old_1.0")])
+        view.store_metadata(adapter.METADATA_KEY, older)
+        store, report = adapter.load_store(view)
+        assert store.ids() == ["current"] and report.first
+        assert bn.log.find("warn", "holds a list written by an older Work List version")
+        ((_, backup, info),) = adapter.describe_backups(view)
+        assert backup == older and info.origin == adapter.ORIGIN_OLDER_VERSION
+        adapter.save_store(view, store)  # nothing else changed: the old document goes
+        assert adapter.METADATA_KEY not in view.metadata_store
+
+    def test_a_document_that_cannot_be_backed_up_stays(self, view, monkeypatch):
+        view.store_metadata(adapter.METADATA_KEY, encode_document([make_item("a")]))
+        store, _ = adapter.load_store(view)
+        original = view.store_metadata
+
+        def failing(key, value, *args, **kwargs):
+            if key.startswith(adapter.BACKUP_METADATA_KEY):
+                raise RuntimeError("disk full")
+            original(key, value)
+
+        monkeypatch.setattr(view, "store_metadata", failing)
+        adapter.save_store(view, store)
+        assert adapter.METADATA_KEY in view.metadata_store and ITEM + "a" in view.metadata_store
+        assert bn.log.find("error", "could not be backed up, so it is left in place")
+
+
+class TestBackupDescriptions:
+    def test_backup_current_of_items(self, view):
+        adapter.save_store(view, _store(make_item("a", addr=0x400110)))
+        view.store_metadata(ITEM + "bad", "{x")
+        assert adapter.backup_current(view, "before merging t.json") is True
+        ((key, raw, info),) = adapter.describe_backups(view)
+        decoded = adapter.read_stored(view, raw)
+        assert [item.id for item in decoded.items] == ["a"] and decoded.skipped == 1
+        assert info.origin == "before merging t.json" and key == adapter.BACKUP_METADATA_KEY
+        assert adapter.backup_current(view, "again") is False  # the same list
+
+    def test_backup_current_failure(self, view, monkeypatch):
+        adapter.save_store(view, _store(make_item("a")))
+        monkeypatch.setattr(adapter, "backup_document", lambda *a: (_ for _ in ()).throw(adapter.WorkListError("big")))
+        assert adapter.backup_current(view) is False and bn.log.find("error", "could not back up")
+
+    def test_descriptions_follow_the_rotation(self, view):
+        for number in range(10):
+            view.store_metadata(adapter.METADATA_KEY, encode_document([make_item(f"n{number}")]))
+            adapter.backup_current(view, f"reason {number}")
+        described = adapter.describe_backups(view)
+        assert [info.origin for _, _, info in described] == [f"reason {number}" for number in range(9, 1, -1)]
+        index = json.loads(view.metadata_store[adapter.BACKUP_INFO_METADATA_KEY])
+        assert len(index["entries"]) == adapter.MAX_BACKUPS  # descriptions of dropped backups are dropped
+
+    def test_backups_without_a_description(self, view):
+        view.store_metadata(adapter.BACKUP_METADATA_KEY, "made by an older version")
+        assert adapter.describe_backups(view) == [(adapter.BACKUP_METADATA_KEY, "made by an older version", None)]
+        view.store_metadata(adapter.BACKUP_INFO_METADATA_KEY, "garbage")
+        assert adapter.describe_backups(view)[0][2] is None
+        view.store_metadata(adapter.METADATA_KEY, "unreadable")
+        adapter.load_store(view)  # a new backup next to the undescribed one; the broken index is replaced
+        (newest, oldest) = adapter.describe_backups(view)
+        assert newest[2].origin == adapter.ORIGIN_UNREADABLE and oldest[2] is None
+
+    def test_a_failing_description_does_not_fail_the_backup(self, view, monkeypatch):
+        original = view.store_metadata
+
+        def failing(key, value, *args, **kwargs):
+            if key == adapter.BACKUP_INFO_METADATA_KEY:
+                raise RuntimeError("no room")
+            original(key, value)
+
+        monkeypatch.setattr(view, "store_metadata", failing)
+        view.store_metadata(adapter.METADATA_KEY, "broken")
+        _, report = adapter.load_store(view)
+        assert report.backed_up and bn.log.find("warn", "could not record when the backup was made: no room")
+
+
+class TestDecodeCache:
+    def test_cache_is_bounded(self):
+        for _ in range(adapter._CACHE_LIMIT + 5):
+            bv = bn.FakeBinaryView(b"")
+            adapter.save_store(bv, _store(make_item("a")))
+            adapter.load_store(bv)
+        assert len(adapter._DECODED) <= adapter._CACHE_LIMIT
+
+    def test_values_stored_by_hand(self, view):
+        view.store_metadata(ITEM + "x", encode_item(make_item("x", addr=0x10110), 0x10000))
+        store, report = adapter.load_store(view)
+        assert store.get("x").addr == 0x400110 and report.relocated_from == 0x10000
+        assert bn.log.find("info", "the image base changed from 0x10000 to 0x400000")

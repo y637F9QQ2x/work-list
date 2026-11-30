@@ -1,0 +1,74 @@
+"""Test configuration: the fake ``binaryninja`` package must win over any real one.
+
+This runs before any test module is imported: the fake package directory, the
+repository root and the tests directory (for ``_support``) go to the front of
+``sys.path``, and any already imported real ``binaryninja`` modules are dropped
+from ``sys.modules``.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(TESTS_DIR)
+FAKE_DIR = os.path.join(TESTS_DIR, "fake_binaryninja")
+
+for _path in (TESTS_DIR, REPO_ROOT, FAKE_DIR):
+    while _path in sys.path:
+        sys.path.remove(_path)
+    sys.path.insert(0, _path)
+for _name in [name for name in sys.modules if name == "binaryninja" or name.startswith("binaryninja.")]:
+    del sys.modules[_name]
+
+import binaryninja  # noqa: E402  (the fake, by construction)
+import pytest  # noqa: E402
+
+assert getattr(binaryninja, "FAKE", False), "the real binaryninja module was imported"
+
+from _support import Clock, Ids  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _fresh_fake_api():
+    """Every test starts with an empty fake API state and empty adapter caches."""
+    binaryninja.reset()
+    _clear_adapter_caches()
+    yield
+    binaryninja.reset()
+    _clear_adapter_caches()
+
+
+def _clear_adapter_caches() -> None:
+    for name, module in list(sys.modules.items()):
+        if name.endswith("work_list.bn_adapter") and module is not None:
+            for cache in ("_LOGGERS", "_SESSION_LOCKS", "_SNAPSHOTS", "_REPORTED", "_PROTECTED", "_DECODED"):
+                getattr(module, cache).clear()
+
+
+@pytest.fixture
+def bn():
+    return binaryninja
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def ids() -> Ids:
+    return Ids()
+
+
+@pytest.fixture
+def view() -> binaryninja.FakeBinaryView:
+    """A 0x1000-byte PE-like view at 0x400000 with three functions (two overlapping)."""
+    file = binaryninja.FakeFileMetadata("C:/samples/sample.exe.bndb", "C:/samples/sample.exe")
+    bv = binaryninja.FakeBinaryView(bytes(range(256)) * 16, file=file, start=0x400000, view_type="PE")
+    bv.add_function(0x400100, 0x80, "main")
+    bv.add_function(0x400200, 0x40, "helper")
+    bv.add_function(0x400220, 0x10, "inner")  # inside helper (shared code)
+    bv.add_section(".text", 0x400000, 0x1000)
+    return bv

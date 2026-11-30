@@ -1,0 +1,442 @@
+"""The per-item storage layout (core.layout) and the backup index (core.backups)."""
+
+from __future__ import annotations
+
+import json
+import random
+
+import pytest
+
+from _support import make_item, mutate, random_items
+from work_list.core import backups as backups_module
+from work_list.core import layout as layout_module
+from work_list.core.backups import (
+    BackupInfo,
+    clean_origin,
+    decode_backup_index,
+    encode_backup_index,
+    remember_backup,
+    value_digest,
+)
+from work_list.core.errors import CapacityError, NewerSchemaError, ParseError, SchemaError, ValidationError
+from work_list.core.layout import (
+    StoredItem,
+    assemble,
+    backup_document,
+    decode_index,
+    decode_item,
+    encode_index,
+    encode_item,
+    order_items,
+    plan_save,
+)
+from work_list.core.store import decode_document
+
+SEED = 42
+ITERATIONS = 2000
+
+
+def _value(**document):
+    return json.dumps(document)
+
+
+# ------------------------------------------------------------------- items
+
+
+class TestItemValues:
+    def test_round_trip(self):
+        item = make_item("a1", "T\xe9st \U0001f4dd", addr=0x400110, func_addr=0x400100, labels=["x"], notes="n\nm")
+        text = encode_item(item, 0x400000)
+        assert text.isascii() and " " not in text.split('"title"')[0]
+        assert decode_item(text) == StoredItem(item, 0x400000)
+        assert decode_item(text.encode("utf-8"), "a1").item == item
+        assert decode_item(bytearray(text.encode("utf-8"))).image_base == 0x400000
+        assert decode_item(encode_item(item)) == StoredItem(item, None)
+
+    def test_unknown_keys_are_ignored(self):
+        raw = _value(format="work-list-item", schema=2, future=1, item={"id": "a", "title": "T", "later": True})
+        assert decode_item(raw).item == make_item("a", "T", created="", updated="")
+
+    @pytest.mark.parametrize(
+        ("raw", "message"),
+        [
+            (5, "is a int, not text"),
+            ("[]", "must be a JSON object"),
+            ("{oops", "invalid JSON"),
+            (_value(format="other", schema=2, item={}), "format is 'other'"),
+            (_value(format="work-list-item", item={"id": "a", "title": "T"}), "no valid schema number"),
+            (_value(format="work-list-item", schema=True, item={}), "no valid schema number"),
+            (_value(format="work-list-item", schema=1, item={}), "unsupported item value schema 1"),
+            (_value(format="work-list-item", schema=2), "has no 'item' object"),
+            (_value(format="work-list-item", schema=2, item={"id": "a"}), "missing required field 'title'"),
+            (_value(format="work-list-item", schema=2, item=[1]), "an item must be an object"),
+            (_value(format="work-list-item", schema=2, image_base=-1, item={"id": "a", "title": "T"}), "image_base"),
+            (b"\xff\xfe\x00", "item value"),
+        ],
+    )
+    def test_invalid_values(self, raw, message):
+        with pytest.raises(ParseError, match=message):
+            decode_item(raw)
+
+    def test_newer_and_older_schemas(self):
+        with pytest.raises(NewerSchemaError, match="schema 3, which is newer than the supported schema 2"):
+            decode_item(_value(format="work-list-item", schema=3, item={}))
+        with pytest.raises(SchemaError):
+            decode_item(_value(format="work-list-item", schema=0, item={}))
+
+    def test_the_key_must_match_the_id(self):
+        with pytest.raises(ParseError, match="does not match its key"):
+            decode_item(encode_item(make_item("a")), "b")
+
+    def test_encode_checks_its_input(self):
+        with pytest.raises(TypeError):
+            encode_item({"id": "a"})  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            encode_item(make_item("a"), -5)
+
+    def test_relocation(self):
+        item = make_item("a", addr=0x400110, func_addr=0x400100)
+        stored = StoredItem(item, 0x400000)
+        moved = stored.at(0x10000)
+        assert (moved.addr, moved.func_addr) == (0x10110, 0x10100)
+        assert stored.at(0x400000) is item and stored.at(None) is item
+        assert StoredItem(item, None).at(0x10000) is item
+        general = StoredItem(make_item("g"), 0x400000)
+        assert general.at(0) is general.item
+        wrapped = StoredItem(make_item("w", addr=0x10), 0x100).at(0)
+        assert wrapped.addr == (0x10 - 0x100) % (1 << 64)  # modulo 2**64, like a rebase
+
+
+# ------------------------------------------------------------------- index
+
+
+class TestIndex:
+    def test_round_trip(self):
+        text = encode_index(["b", "a", "c:1"])
+        assert json.loads(text) == {"format": "work-list-index", "schema": 2, "ids": ["b", "a", "c:1"]}
+        assert decode_index(text) == ["b", "a", "c:1"]
+        assert decode_index(encode_index([])) == []
+
+    def test_invalid_entries_are_dropped(self):
+        raw = _value(format="work-list-index", schema=2, ids=["a", "a", 5, "", "-bad", "b"])
+        assert decode_index(raw) == ["a", "b"]
+
+    @pytest.mark.parametrize(
+        "raw",
+        [
+            _value(format="work-list-index", schema=2),
+            _value(format="work-list-index", schema=2, ids="a"),
+            _value(format="work-list-item", schema=2, ids=[]),
+            "null",
+            None,
+        ],
+    )
+    def test_invalid_indexes(self, raw):
+        with pytest.raises(ParseError):
+            decode_index(raw)
+
+    def test_newer_index(self):
+        with pytest.raises(NewerSchemaError):
+            decode_index(_value(format="work-list-index", schema=9, ids=[]))
+
+    def test_encode_validates(self, monkeypatch):
+        with pytest.raises(ValidationError, match="more than once"):
+            encode_index(["a", "a"])
+        with pytest.raises(ValidationError):
+            encode_index(["bad id"])
+        monkeypatch.setattr(layout_module, "MAX_ITEMS", 2)
+        with pytest.raises(CapacityError):
+            encode_index(["a", "b", "c"])
+
+
+# ---------------------------------------------------------------- assembly
+
+
+class TestAssemble:
+    def test_order(self):
+        items = [
+            make_item("late", created="2026-03-01T00:00:00Z"),
+            make_item("unknown", created=""),
+            make_item("early", created="2026-01-01T00:00:00Z"),
+            make_item("x", created="2026-02-01T00:00:00Z"),
+            make_item("w", created="2026-02-01T00:00:00Z"),
+        ]
+        ordered = order_items(["x", "gone", "late"], items)
+        assert [item.id for item in ordered] == ["x", "late", "early", "w", "unknown"]
+        assert [item.id for item in order_items(None, items)] == ["early", "w", "x", "late", "unknown"]
+
+    def test_values_become_the_list(self):
+        values = {
+            "b": encode_item(make_item("b", addr=0x10110), 0x10000),
+            "a": encode_item(make_item("a", addr=0x400120), 0x400000),
+            "c": encode_item(make_item("c")),
+        }
+        result = assemble(["a", "b"], values, 0x400000)
+        assert [item.id for item in result.items] == ["a", "b", "c"]
+        assert result.items[1].addr == 0x400110 and result.moved_from == (0x10000,)
+        assert set(result.stored) == {"a", "b", "c"} and not result.unreadable and result.warnings() == []
+        assert assemble(None, {}, None).items == []
+
+    def test_unreadable_values_are_reported(self):
+        values = {
+            "ok": encode_item(make_item("ok")),
+            "broken": "{oops",
+            "bad key": encode_item(make_item("x")),
+            "other": encode_item(make_item("mismatch")),
+            "future": _value(format="work-list-item", schema=3, item={"id": "future", "title": "T"}),
+        }
+        result = assemble(None, values, 0)
+        assert [item.id for item in result.items] == ["ok"]
+        assert sorted(result.unreadable) == ["bad key", "broken", "future", "other"]
+        assert result.newer == ("future",)
+        assert "invalid JSON" in result.unreadable["broken"] and "does not match" in result.unreadable["other"]
+        assert any(line.startswith("stored work item 'broken' skipped: invalid JSON") for line in result.warnings())
+
+    def test_custom_decoder(self):
+        seen = []
+
+        def decode(item_id, raw):
+            seen.append(item_id)
+            return StoredItem(make_item(item_id, raw))
+
+        result = assemble(["b"], {"a": "A", "b": "B"}, None, decode=decode)
+        assert sorted(seen) == ["a", "b"] and [item.title for item in result.items] == ["B", "A"]
+
+    def test_more_values_than_a_list_holds(self, monkeypatch):
+        monkeypatch.setattr(layout_module, "MAX_ITEMS", 2)
+        values = {name: encode_item(make_item(name)) for name in ("a", "b", "c")}
+        result = assemble(["c", "b", "a"], values, None)
+        assert [item.id for item in result.items] == ["c", "b"]
+        assert result.unreadable == {"a": "a work list holds at most 2 items"} and "a" not in result.stored
+
+
+# -------------------------------------------------------------------- saving
+
+
+def _apply(values, plan):
+    values = dict(values)
+    values.update(plan.writes)
+    for item_id in plan.removals:
+        values.pop(item_id)
+    return values
+
+
+class TestPlanSave:
+    def test_first_save_writes_everything(self):
+        items = [make_item("a"), make_item("b", addr=0x400110)]
+        plan = plan_save(items, {}, None, 0x400000)
+        assert sorted(plan.writes) == ["a", "b"] and plan.removals == [] and decode_index(plan.index) == ["a", "b"]
+        assert not plan.empty
+
+    def test_one_change_writes_one_value(self):
+        items = [make_item("a"), make_item("b"), make_item("c")]
+        stored = {item.id: StoredItem(item, 0x400000) for item in items}
+        changed = [items[0], make_item("b", "Edited"), items[2]]
+        plan = plan_save(changed, stored, ["a", "b", "c"], 0x400000)
+        assert list(plan.writes) == ["b"] and plan.index is None and plan.removals == []
+        assert plan_save(items, stored, ["a", "b", "c"], 0x400000).empty
+
+    def test_removal_and_order(self):
+        items = [make_item("a"), make_item("b")]
+        stored = {item.id: StoredItem(item) for item in items + [make_item("gone")]}
+        plan = plan_save(list(reversed(items)), stored, ["a", "b", "gone"], None)
+        assert plan.writes == {} and plan.removals == ["gone"] and decode_index(plan.index) == ["b", "a"]
+
+    def test_unreadable_values_are_kept(self):
+        plan = plan_save([make_item("a")], {"a": StoredItem(make_item("a"))}, ["a", "x"], None, keep=["x"])
+        assert plan.removals == [] and decode_index(plan.index) == ["a"]
+
+    def test_items_at_another_base_are_not_rewritten(self):
+        item = make_item("a", addr=0x400110, func_addr=0x400100)
+        stored = {"a": StoredItem(item, 0x400000)}
+        moved = StoredItem(item, 0x400000).at(0x10000)
+        assert plan_save([moved], stored, ["a"], 0x10000).empty
+        plan = plan_save([make_item("a", "new", addr=0x10110)], stored, ["a"], 0x10000)
+        assert decode_item(plan.writes["a"]) == StoredItem(make_item("a", "new", addr=0x10110), 0x10000)
+
+    def test_invalid_input(self, monkeypatch):
+        with pytest.raises(ValidationError, match="more than once"):
+            plan_save([make_item("a"), make_item("a")], {}, None, None)
+        with pytest.raises(TypeError):
+            plan_save(["a"], {}, None, None)  # type: ignore[list-item]
+        monkeypatch.setattr(layout_module, "MAX_ITEMS", 1)
+        with pytest.raises(CapacityError):
+            plan_save([make_item("a"), make_item("b")], {}, None, None)
+
+    def test_property_saves_then_loads_give_the_same_list(self):
+        rng = random.Random(SEED)
+        values: dict = {}
+        index = None
+        items = random_items(rng, 30)
+        base = 0x400000
+        for _ in range(120):
+            roll = rng.random()
+            if roll < 0.4 and items:
+                position = rng.randrange(len(items))
+                items[position] = mutate(rng, items[position])
+            elif roll < 0.55 and items:
+                del items[rng.randrange(len(items))]
+            elif roll < 0.7:
+                items.append(random_items(rng, 1)[0].__class__(id=f"n{rng.getrandbits(32):08x}", title="new"))
+            elif roll < 0.8:
+                rng.shuffle(items)
+            else:
+                shift = rng.choice([0x1000, -0x1000, 0x10000])
+                items = [StoredItem(item, base).at(base + shift) for item in items]
+                base += shift
+            loaded = assemble(index, values, base)
+            plan = plan_save(items, loaded.stored, index, base)
+            values = _apply(values, plan)
+            if plan.index is not None:
+                index = decode_index(plan.index)
+            again = assemble(index, values, base)
+            assert again.items == items and not again.unreadable
+            assert plan_save(items, again.stored, index, base).empty
+
+
+# -------------------------------------------------------------------- backups
+
+
+class TestBackupDocument:
+    def test_readable_and_unreadable_values(self):
+        unreadable = {
+            "z": "{oops",
+            "y": _value(format="work-list-item", schema=3, item={"id": "y", "title": ""}),
+            "x": b"\xff",
+            "w": {"nested": [1.5, float("nan"), b"b", None, True]},
+            "v": 7,
+        }
+        text = backup_document([make_item("a", addr=0x400110)], unreadable, 0x400000)
+        document = json.loads(text)
+        assert document["image_base"] == 0x400000 and document["items"][0]["id"] == "a"
+        assert document["items"][1] == 7 and document["items"][2] == {"nested": [1.5, "nan", "b", None, True]}
+        assert document["items"][3] == "\ufffd" and document["items"][4] == {"id": "y", "title": ""}
+        assert document["items"][5] == "{oops"
+        result = decode_document(text, strict=False)
+        assert [item.id for item in result.items] == ["a"] and result.skipped == 5
+        assert "image_base" not in json.loads(backup_document([], {}))
+
+    def test_deep_values_are_cut(self):
+        deep: object = "leaf"
+        for _ in range(40):
+            deep = [deep]
+        text = backup_document([], {"d": deep})
+        assert text.count("[") <= 18
+
+    def test_odd_values_are_described(self):
+        text = backup_document([], {"o": object(), "t": ("a",)})
+        assert json.loads(text)["items"][0] == "a value of type object" and json.loads(text)["items"][1] == ["a"]
+
+    def test_size_limit(self, monkeypatch):
+        monkeypatch.setattr(layout_module, "MAX_INPUT_BYTES", 50)
+        with pytest.raises(CapacityError, match="the backup would be"):
+            backup_document([make_item("a", "x" * 100)], {})
+
+
+class TestBackupIndex:
+    def test_digests(self):
+        assert value_digest("a") != value_digest(b"a") != value_digest(["a"])
+        assert value_digest({"a": 1, "b": 2}) == value_digest({"b": 2, "a": 1})
+        assert len(value_digest(object())) == 32 and value_digest("\ud800") == value_digest("\ud800")
+        mixed = {1: "a", "b": 2}  # keys json cannot sort
+        assert len(value_digest(mixed)) == 32 and value_digest(mixed) == value_digest({3: "z", "c": 4})  # by type only
+        assert value_digest(float("nan")) == value_digest(float("nan"))
+
+    def test_clean_origin(self):
+        assert clean_origin("before  merging\tx.json\n") == "before merging x.json"
+        assert clean_origin("a\u202eb\x00c") == "a b c"
+        assert clean_origin(5) == ""
+        long = clean_origin("x" * 500)
+        assert len(long) == backups_module.MAX_ORIGIN_LENGTH and long.endswith("...")
+
+    def test_round_trip(self):
+        entries = [BackupInfo("0" * 32, "2026-01-31T12:00:00Z", "before merging t.json"), BackupInfo("1" * 32)]
+        text = encode_backup_index(entries)
+        assert decode_backup_index(text) == entries
+        assert decode_backup_index(text.encode("utf-8")) == entries
+
+    def test_invalid_entries_are_dropped(self):
+        rows = [
+            {"digest": "0" * 32, "saved": "2026-01-31 12:00", "origin": "o\u202e"},
+            {"digest": "0" * 32, "origin": "duplicate"},
+            {"digest": "bad"},
+            {"digest": "1" * 32, "saved": "yesterday"},
+            "row",
+        ]
+        result = decode_backup_index(json.dumps({"format": "work-list-backups", "entries": rows}))
+        assert result == [BackupInfo("0" * 32, "2026-01-31T12:00:00Z", "o")]
+
+    @pytest.mark.parametrize(
+        "raw",
+        [b"\xff", 5, "[]", json.dumps({"format": "x", "entries": []}), json.dumps({"format": "work-list-backups"})],
+    )
+    def test_invalid_indexes(self, raw):
+        with pytest.raises(ParseError):
+            decode_backup_index(raw)
+
+    def test_encode_validates(self):
+        with pytest.raises(TypeError):
+            encode_backup_index(["x"])  # type: ignore[list-item]
+        with pytest.raises(ValidationError):
+            encode_backup_index([BackupInfo("short")])
+        with pytest.raises(ValidationError):
+            encode_backup_index([BackupInfo("0" * 32, "never")])
+        many = [BackupInfo(f"{number:032x}") for number in range(40)]
+        assert len(json.loads(encode_backup_index(many))["entries"]) == backups_module.MAX_BACKUP_ENTRIES
+        assert len(decode_backup_index(encode_backup_index(many))) == backups_module.MAX_BACKUP_ENTRIES
+
+    def test_remember(self):
+        old = [BackupInfo("1" * 32, origin="one"), BackupInfo("2" * 32, origin="two"), BackupInfo("3" * 32)]
+        new = BackupInfo("4" * 32, origin="four")
+        assert remember_backup(old, new, ["1" * 32, "3" * 32]) == [new, old[0], old[2]]
+        again = remember_backup(old, BackupInfo("1" * 32, origin="again"), ["1" * 32, "2" * 32])
+        assert [entry.origin for entry in again] == ["again", "two"]
+        many = [BackupInfo(f"{number:032x}") for number in range(40)]
+        assert len(remember_backup(many, new, [entry.digest for entry in many])) == backups_module.MAX_BACKUP_ENTRIES
+
+
+# ---------------------------------------------------------------------- fuzz
+
+_TOKENS = ['{', '}', '[', ']', ',', ':', '"', '\\', 'null', '2', '3', '-1', '"format"', '"schema"', '"item"',
+           '"ids"', '"work-list-item"', '"work-list-index"', '"image_base"', '"id"', '"title"', '"\\ud800"']
+
+
+def _mutations(rng, text):
+    for _ in range(ITERATIONS):
+        chars = list(text)
+        for _ in range(rng.randint(1, 4)):
+            position = rng.randrange(len(chars) + 1)
+            roll = rng.random()
+            if roll < 0.4:
+                chars[position:position] = rng.choice(_TOKENS)
+            elif roll < 0.7 and chars:
+                del chars[position : position + rng.randint(1, 6)]
+            else:
+                chars[position:position] = chr(rng.randrange(0x30000))
+        yield "".join(chars)
+
+
+def test_fuzz_item_values_and_indexes():
+    rng = random.Random(SEED)
+    item_text = encode_item(make_item("a1", addr=0x400110, labels=["x"]), 0x400000)
+    for text in _mutations(rng, item_text):
+        try:
+            decode_item(text, "a1")
+        except ParseError:
+            pass
+    for text in _mutations(rng, encode_index(["a", "b", "c"])):
+        try:
+            decode_index(text)
+        except ParseError:
+            pass
+
+
+def test_fuzz_backup_index():
+    rng = random.Random(SEED)
+    text = encode_backup_index([BackupInfo("0" * 32, "2026-01-31T12:00:00Z", "x")])
+    for mutated in _mutations(rng, text):
+        try:
+            entries = decode_backup_index(mutated)
+        except ParseError:
+            continue
+        assert all(isinstance(entry, BackupInfo) for entry in entries)

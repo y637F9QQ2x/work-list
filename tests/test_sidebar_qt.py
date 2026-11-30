@@ -1,0 +1,258 @@
+"""The Work List sidebar with real Qt widgets and a stand-in for binaryninjaui.
+
+Skipped where PySide6 is not installed (Binary Ninja ships it; plain CI may not).
+"""
+
+from __future__ import annotations
+
+import sys
+import types
+
+import pytest
+
+QtWidgets = pytest.importorskip("PySide6.QtWidgets")
+
+import binaryninja as bn  # noqa: E402
+from _support import make_item  # noqa: E402
+from work_list import bn_adapter as adapter  # noqa: E402
+from work_list import plugin  # noqa: E402
+from work_list.core.models import Status  # noqa: E402
+from work_list.core.store import WorkListStore  # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def app():
+    return QtWidgets.QApplication.instance() or QtWidgets.QApplication(["work-list-tests"])
+
+
+@pytest.fixture
+def ui(app, monkeypatch):
+    module = types.ModuleType("binaryninjaui")
+
+    class SidebarWidget(QtWidgets.QWidget):
+        def __init__(self, name):
+            QtWidgets.QWidget.__init__(self)
+            self.name = name
+
+    class SidebarWidgetType:
+        def __init__(self, icon, name):
+            self.icon, self.name = icon, name
+
+    class Sidebar:
+        types: list = []
+
+        @classmethod
+        def addSidebarWidgetType(cls, widget_type):  # noqa: N802
+            cls.types.append(widget_type)
+
+    module.SidebarWidget = SidebarWidget
+    module.SidebarWidgetType = SidebarWidgetType
+    module.Sidebar = Sidebar
+    module.SidebarWidgetLocation = types.SimpleNamespace(RightContent="right")
+    module.SidebarContextSensitivity = types.SimpleNamespace(SelfManagedSidebarContext="self")
+    monkeypatch.setitem(sys.modules, "binaryninjaui", module)
+    plugin._register_settings()
+    return module
+
+
+@pytest.fixture
+def widget(ui, view):
+    adapter.save_store(
+        view,
+        WorkListStore(
+            [
+                make_item("a1", "Open item", addr=0x400110, priority="high"),
+                make_item("b2", "Done item", addr=0x400210, status="done"),
+                make_item("c3", "General"),
+            ]
+        ),
+    )
+    assert plugin._register_sidebar() is True
+    widget_type = ui.Sidebar.types[-1]
+    assert widget_type.name == "Work List" and not widget_type.icon.isNull()
+    assert widget_type.defaultLocation() == "right" and widget_type.contextSensitivity() == "self"
+    created = widget_type.createWidget(None, view)
+    yield created
+    created.timer.stop()
+
+
+def _titles(widget):
+    return [widget.table.item(row, 2).text() for row in range(widget.table.rowCount())]
+
+
+class TestSidebar:
+    def test_rows_filter_and_status(self, widget):
+        assert _titles(widget) == ["Open item", "General"]
+        assert widget.status.text() == "2 of 3 work items shown"
+        assert widget.table.item(0, 4).text() == "main"
+        widget.open_only.setChecked(False)
+        assert _titles(widget) == ["Open item", "General", "Done item"]
+        widget.search.setText("fn:helper")
+        assert widget._debounce.isActive()  # typing does not reload the list on every key
+        widget._debounce.timeout.emit()
+        assert _titles(widget) == ["Done item"]
+        widget.search.setText("status:bogus")
+        widget.refresh()
+        assert _titles(widget) == [] and widget.status.text().startswith("Search: unknown status")
+
+    def test_sorting_uses_the_item_order(self, widget):
+        widget.open_only.setChecked(False)
+        assert _titles(widget) == ["Open item", "General", "Done item"]  # report order until a header is clicked
+        widget.sort_by(0)
+        assert _titles(widget)[-1] == "Done item"
+        widget.sort_by(0)  # the same column again: reversed
+        assert _titles(widget)[0] == "Done item"
+        widget.sort_by(3)  # by address: items without one first
+        assert _titles(widget)[0] == "General"
+        widget.refresh()  # the chosen order survives a refresh
+        assert _titles(widget)[0] == "General"
+        plain = QtWidgets.QTableWidgetItem("x")
+        assert (widget.table.item(0, 0) < plain) in (True, False)  # falls back to text order
+
+    def test_double_click_navigates_or_edits(self, widget, view):
+        widget.activate(0)
+        assert view.navigations[-1][1] == 0x400110
+        bn.queue_answers("get_form_input", {"Title (required)": "General, edited"})
+        widget.activate(1)  # the general item has no address: it is opened for editing
+        assert len(view.navigations) == 1 and "General, edited" in _titles(widget)
+        widget.activate(99)
+        widget._navigate(1)
+        assert widget._row_item(99) == (None, None) and len(view.navigations) == 1
+
+    def test_polling_picks_up_changes(self, widget, view):
+        widget._poll()
+        assert _titles(widget) == ["Open item", "General"]
+        store, _ = adapter.load_store(view)
+        store.create("Added elsewhere", addr=0x400120)
+        adapter.save_store(view, store)
+        widget._poll()
+        assert "Added elsewhere" in _titles(widget)
+
+    def test_view_changes(self, widget):
+        widget.notifyViewChanged(None)
+        assert widget.bv is None and widget.status.text() == "Open a binary to see its work list."
+        widget._poll()  # nothing to poll without a view
+
+        class Frame:
+            def getCurrentViewInterface(self):  # noqa: N802
+                raise RuntimeError("closing")
+
+        widget.notifyViewChanged(Frame())
+        assert widget.bv is None
+
+    def test_context_menu_actions(self, widget, view):
+        actions = {action.text(): action for action in widget.build_menu(0).actions()}
+        assert list(actions) == ["Go to Address", "Edit...", "Set Status", "Delete...", "", "Add General Item...", "Refresh"]
+        actions["Go to Address"].trigger()
+        assert view.navigations[-1][1] == 0x400110
+        statuses = {action.text(): action for action in actions["Set Status"].menu().actions()}
+        assert list(statuses) == ["To do", "In progress", "Done", "Won't fix"]
+        statuses["Done"].trigger()
+        assert adapter.load_store(view)[0].get("a1").status is Status.DONE
+        assert _titles(widget) == ["General"]
+        bn.queue_answers("get_form_input", {"Title (required)": "Renamed general"})
+        actions = {action.text(): action for action in widget.build_menu(0).actions()}
+        assert "Go to Address" not in actions  # the general item has no address
+        actions["Edit..."].trigger()
+        assert _titles(widget) == ["Renamed general"]
+        bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+        {action.text(): action for action in widget.build_menu(0).actions()}["Delete..."].trigger()
+        assert _titles(widget) == []
+        empty_area = widget.build_menu(-1).actions()
+        assert [action.text() for action in empty_area] == ["Add General Item...", "Refresh"]
+        bn.queue_answers("get_form_input", {"Title (required)": "From the sidebar"})
+        empty_area[0].trigger()
+        assert _titles(widget) == ["From the sidebar"]
+        empty_area[1].trigger()
+
+    def test_menu_opens_at_the_cursor(self, widget, monkeypatch):
+        shown = []
+
+        class Menu:
+            def exec(self, point):
+                shown.append(point)
+
+        rows = []
+        monkeypatch.setattr(widget, "build_menu", lambda row: rows.append(row) or Menu())
+        widget._menu(widget.table.visualItemRect(widget.table.item(1, 0)).center())
+        assert rows == [1] and len(shown) == 1
+
+    def test_errors_in_actions_are_reported(self, widget, view, monkeypatch):
+        monkeypatch.setattr(plugin, "set_status_by_id", lambda bv, item_id, status: (_ for _ in ()).throw(OSError("closed")))
+        widget._run("Set Status", lambda: plugin.set_status_by_id(view, "a1", Status.DONE))
+        assert "Set Status: closed" in bn.message_boxes[-1]["text"]
+
+    def test_registration_failure_is_logged(self, ui, monkeypatch):
+        monkeypatch.setattr(ui.Sidebar, "addSidebarWidgetType", classmethod(lambda cls, t: (_ for _ in ()).throw(RuntimeError("no"))))
+        assert plugin._register_sidebar() is False
+        assert bn.log.find("warn", "could not add the Work List sidebar: no")
+
+
+class TestRefreshKeepsThePlace:
+    """Working through a long list: a refresh must not jump back to the top."""
+
+    @pytest.fixture
+    def long_widget(self, ui, view):
+        items = [make_item(f"i{number:02d}", f"Item {number:02d}", addr=0x400100 + number) for number in range(80)]
+        adapter.save_store(view, WorkListStore(items))
+        assert plugin._register_sidebar() is True
+        created = ui.Sidebar.types[-1].createWidget(None, view)
+        created.resize(400, 300)
+        created.show()
+        QtWidgets.QApplication.processEvents()
+        yield created
+        created.timer.stop()
+        created.close()
+
+    def test_selection_and_scroll_position_survive_a_status_change(self, long_widget, view):
+        widget = long_widget
+        bar = widget.table.verticalScrollBar()
+        assert bar.maximum() > 0
+        assert widget.select_id("i60") and widget.selected_id() == "i60"
+        bar.setValue(bar.maximum() // 2)
+        position = bar.value()
+        row = next(row for row in range(widget.table.rowCount()) if widget._row_item(row)[0] == "i59")
+        menu = widget.build_menu(row)
+        statuses = {action.text(): action for action in menu.actions() if action.menu() is not None}
+        {action.text(): action for action in statuses["Set Status"].menu().actions()}["In progress"].trigger()
+        assert adapter.load_store(view)[0].get("i59").status is Status.IN_PROGRESS
+        changed = next(row for row in range(widget.table.rowCount()) if widget._row_item(row)[0] == "i59")
+        assert widget.table.item(changed, 0).text() == "In progress"  # the table was rebuilt
+        assert widget.selected_id() == "i60" and bar.value() == position
+
+    def test_a_vanished_selection_is_dropped(self, long_widget, view):
+        widget = long_widget
+        widget.select_id("i05")
+        plugin.set_status_by_id(view, "i05", Status.DONE)
+        widget.refresh()  # done items are hidden ("Open items only")
+        assert widget.selected_id() is None and widget.select_id("i05") is False
+        assert widget.select_id(None) is False
+
+    def test_unchanged_rows_are_not_rebuilt(self, long_widget, view):
+        widget = long_widget
+        first = widget.table.item(0, 2)
+        view.store_metadata(adapter.REVISION_METADATA_KEY, "touched by another writer")
+        widget._poll()  # the token changed, the rows did not
+        assert widget.table.item(0, 2) is first
+        store, _ = adapter.load_store(view)
+        store.update("i00", title="Renamed")
+        adapter.save_store(view, store)
+        widget._poll()
+        assert widget.table.item(0, 2).text() == "Renamed"
+
+    def test_another_view_rebuilds(self, long_widget, view):
+        widget = long_widget
+        other = bn.FakeBinaryView(b"\x00" * 16, start=0x400000)
+        adapter.save_store(other, WorkListStore([make_item(f"i{number:02d}", f"Item {number:02d}", addr=0x400100 + number) for number in range(80)]))
+
+        class Interface:
+            def getData(self):  # noqa: N802
+                return other
+
+        class Frame:
+            def getCurrentViewInterface(self):  # noqa: N802
+                return Interface()
+
+        first = widget.table.item(0, 2)
+        widget.notifyViewChanged(Frame())
+        assert widget.bv is other and widget.table.item(0, 2) is not first
