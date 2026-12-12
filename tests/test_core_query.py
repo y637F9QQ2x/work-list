@@ -149,6 +149,20 @@ class TestBuildQuery:
         assert build_query(labels=["back\\slash"]) == 'label:"back\\\\slash"'
         assert parse_query(build_query(labels=["back\\slash"])).label == frozenset({"back\\slash"})
 
+    @pytest.mark.parametrize("owner", ["none", "None", "NONE", "-", "Alice Smith", " none "])
+    def test_owners_named_like_the_unassigned_aliases_round_trip(self, owner):
+        query = build_query(owner=owner)
+        assert parse_query(query).owner == Filter(owner=owner).owner != ""  # that owner, not unassigned
+        assert parse_query(query).matches(make_item("a", owner=owner.strip()))
+        assert not parse_query(query).matches(make_item("b"))
+
+    def test_quoted_owner_values_are_literal(self):
+        assert parse_query('owner:"none"').owner == "none"
+        assert parse_query('owner:"-"').owner == "-"
+        assert build_query(owner="none") == 'owner:"none"' and build_query(owner="-") == 'owner:"-"'
+        assert parse_query("owner:none").owner == "" and parse_query("owner:-").owner == ""  # unquoted: unassigned
+        assert parse_query('owner:""').owner == ""  # an empty owner is unassigned either way
+
     @pytest.mark.parametrize("label", ["", "  ", 5])
     def test_invalid_labels(self, label):
         with pytest.raises(ValidationError, match="invalid label"):

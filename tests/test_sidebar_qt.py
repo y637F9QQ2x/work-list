@@ -182,6 +182,36 @@ class TestSidebar:
         widget._run("Set Status", lambda: plugin.set_status_by_id(view, "a1", Status.DONE))
         assert "Set Status: closed" in bn.message_boxes[-1]["text"]
 
+    def test_typing_and_toggling_do_not_read_the_list_again(self, widget, view, monkeypatch):
+        reads = []
+        real = adapter.load_store
+        monkeypatch.setattr(adapter, "load_store", lambda bv, **kwargs: reads.append(bv) or real(bv, **kwargs))
+        widget.search.setText("open")
+        widget._debounce.timeout.emit()
+        widget.open_only.setChecked(False)
+        widget.search.setText("")
+        widget.refresh()
+        widget._poll()  # the revision token did not change
+        assert reads == [] and _titles(widget) == ["Open item", "General", "Done item"]
+        store, _ = real(view)
+        store.create("Added elsewhere")
+        adapter.save_store(view, store)
+        widget._poll()  # a save changed the token: the list is read again
+        assert len(reads) == 1 and "Added elsewhere" in _titles(widget)
+        {action.text(): action for action in widget.build_menu(-1).actions()}["Refresh"].trigger()
+        assert len(reads) == 2  # Refresh always reads the list
+
+    def test_the_status_line_is_plain_text(self, widget, view):
+        from PySide6.QtCore import Qt
+
+        assert widget.status.textFormat() == Qt.PlainText
+        view.store_metadata(adapter.METADATA_KEY, '{"format": "<b>x</b>", "schema": 2, "items": []}')
+        for key in [key for key in view.metadata_store if key.startswith(adapter.ITEM_METADATA_PREFIX)]:
+            view.remove_metadata(key)
+        view.remove_metadata(adapter.INDEX_METADATA_KEY)
+        widget.refresh(force=True)
+        assert "<b>" in widget.status.text() and "cannot be read" in widget.status.text()
+
     def test_registration_failure_is_logged(self, ui, monkeypatch):
         monkeypatch.setattr(ui.Sidebar, "addSidebarWidgetType", classmethod(lambda cls, t: (_ for _ in ()).throw(RuntimeError("no"))))
         assert plugin._register_sidebar() is False

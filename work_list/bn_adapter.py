@@ -19,12 +19,12 @@ Metadata keys (see :mod:`.core.layout` for the values):
   decide which items exist);
 * :data:`REVISION_METADATA_KEY`: a random token rewritten with every save, so
   menu-state checks can tell whether the list changed without reading it;
-* :data:`METADATA_KEY`: the whole list as one schema-2 document, as written by
-  earlier versions; it is read and converted to the per-item layout with the next
-  change (a copy is kept as a backup);
+* :data:`METADATA_KEY`: the whole list as one schema-2 document (an older
+  single-document layout); it is read and converted to the per-item layout with the
+  next change (a copy is kept as a backup);
 * :data:`EXPORTS_METADATA_KEY` and ``work_list.export.<revision>``: the lists
   recently exported or merged (possible bases of a three-way merge);
-* :data:`BASE_METADATA_KEY`: the merge base written by Work List 1.0 (read only);
+* :data:`BASE_METADATA_KEY`: a merge base in the older single-document layout (read only);
 * :data:`BACKUP_METADATA_KEY` (and ``.1`` to ``.7``): copies of stored lists that
   could not be read completely and of lists replaced by a merge, a clean-up or a
   restore; :data:`BACKUP_INFO_METADATA_KEY` records when and why each was made.
@@ -36,7 +36,8 @@ import codecs
 import contextlib
 import locale
 import os
-import tempfile
+import secrets
+import shutil
 import threading
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Iterator
@@ -243,12 +244,50 @@ def _bounded_put(cache: dict[int, Any], session: int, value: Any) -> None:
 # ------------------------------------------------------------------- metadata
 
 
+class _Unreadable:
+    """A stored value Binary Ninja could not convert to Python (see :func:`_query`).
+
+    Values are equal when the reasons are, so that the caches and the reports that
+    compare stored values keep working; it is never treated as a copy of another
+    value (:func:`_backup`, :func:`_is_backed_up`).
+    """
+
+    __slots__ = ("reason",)
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _Unreadable) and other.reason == self.reason
+
+    def __hash__(self) -> int:
+        return hash(("_Unreadable", self.reason))
+
+    def __repr__(self) -> str:
+        return f"<unreadable stored value: {self.reason}>"
+
+
 def _query(bv: Any, key: str) -> Any:
-    """The stored value, or None when the key does not exist."""
+    """The stored value, None when the key does not exist, or an :class:`_Unreadable`.
+
+    Converting a stored value can fail (a deeply nested array raises RecursionError,
+    an unknown type TypeError, undecodable text UnicodeDecodeError); such a value is
+    returned as an :class:`_Unreadable`, which every decoder rejects like any other
+    value that is not text, so it is reported, kept in place and never mistaken for
+    a missing key.  A view without ``query_metadata`` still raises AttributeError.
+    """
+    query = bv.query_metadata
     try:
-        return bv.query_metadata(key)
+        return query(key)
     except KeyError:
         return None
+    except Exception as exc:
+        return _Unreadable(f"{type(exc).__name__}: {exc}"[:200])
+
+
+def _present(value: Any) -> bool:
+    """True for a stored value that can be copied (neither missing nor unreadable)."""
+    return value is not None and not isinstance(value, _Unreadable)
 
 
 def _remove(bv: Any, key: str) -> None:
@@ -430,6 +469,8 @@ def _backup_entries(bv: Any) -> list[BackupInfo]:
 
 
 def _is_backed_up(bv: Any, raw: Any) -> bool:
+    if not _present(raw):
+        return False  # an unreadable value cannot be copied, so no slot holds it
     return any(_same_value(_query(bv, key), raw) for key in BACKUP_KEYS)
 
 
@@ -438,21 +479,25 @@ def _backup(bv: Any, raw: Any, origin: str = "") -> bool:
 
     Nothing is written when one of the slots already holds the value.  ``origin``
     says why the backup was made; it is recorded with the time in
-    :data:`BACKUP_INFO_METADATA_KEY`.
+    :data:`BACKUP_INFO_METADATA_KEY`.  Slots whose value cannot be read are not
+    moved (like empty slots), so one bad slot cannot make every later backup fail.
     """
+    if not _present(raw):
+        get_logger(bv).log_error(f"could not back up the stored work list: the stored value cannot be read ({raw!r})")
+        return False
     try:
         existing = [_query(bv, key) for key in BACKUP_KEYS]
         if any(_same_value(value, raw) for value in existing):
             return False
         for index in range(len(BACKUP_KEYS) - 1, 0, -1):
-            if existing[index - 1] is not None:
+            if _present(existing[index - 1]):
                 bv.store_metadata(BACKUP_KEYS[index], existing[index - 1])
         bv.store_metadata(BACKUP_KEYS[0], raw)
     except Exception as exc:
         get_logger(bv).log_error(f"could not back up the stored work list: {exc}")
         return False
     try:
-        kept = [value_digest(raw)] + [value_digest(value) for value in existing[:-1] if value is not None]
+        kept = [value_digest(raw)] + [value_digest(value) for value in existing[:-1] if _present(value)]
         info = BackupInfo(kept[0], utc_now(), origin)
         entries = remember_backup(_backup_entries(bv), info, kept)
         bv.store_metadata(BACKUP_INFO_METADATA_KEY, encode_backup_index(entries))
@@ -462,22 +507,34 @@ def _backup(bv: Any, raw: Any, origin: str = "") -> bool:
 
 
 def backup_current(bv: Any, origin: str = "") -> bool:
-    """Back up the stored list before it is replaced wholesale; True if written.
+    """Back up the stored list before it is replaced wholesale.
 
-    A list stored one value per item is backed up as one document (values that
-    cannot be read included as they are).
+    Returns True when a backup was written, False when nothing is stored or a backup
+    slot already holds the stored list.  Raises :class:`AdapterError` when the list
+    cannot be backed up, so that the caller changes nothing.  A list stored one
+    value per item is backed up as one document (values that cannot be read
+    included as they are).
     """
     layout = _read_layout(bv)
-    if not layout.per_item:
-        return layout.legacy is not None and _backup(bv, layout.legacy, origin)
-    base = view_base(bv)
-    try:
-        assembled, _, _ = _assembled(bv, layout, base)
-        text = backup_document(assembled.items, {key: layout.values[key] for key in assembled.unreadable}, base)
-    except WorkListError as exc:
-        get_logger(bv).log_error(f"could not back up the stored work list: {exc}")
+    if not layout.per_item and layout.legacy is None:
         return False
-    return _backup(bv, text, origin)
+    if layout.per_item:
+        base = view_base(bv)
+        try:
+            assembled, _, _ = _assembled(bv, layout, base)
+            value = backup_document(
+                assembled.items, {key: layout.values[key] for key in assembled.unreadable}, base
+            )
+        except WorkListError as exc:
+            get_logger(bv).log_error(f"could not back up the stored work list: {exc}")
+            raise AdapterError(f"could not back up the stored work list ({exc}); nothing was changed") from None
+    else:
+        value = layout.legacy
+    if _backup(bv, value, origin):
+        return True
+    if _is_backed_up(bv, value):
+        return False  # a backup slot already holds this list
+    raise AdapterError("could not back up the stored work list (see the log); nothing was changed")
 
 
 def read_stored(bv: Any, raw: Any) -> LoadResult:
@@ -487,14 +544,14 @@ def read_stored(bv: Any, raw: Any) -> LoadResult:
 
 
 def list_backups(bv: Any) -> list[tuple[str, Any]]:
-    """``(key, stored value)`` of every backup, newest first."""
+    """``(key, stored value)`` of every backup that can be read, newest first."""
     result = []
     for key in BACKUP_KEYS:
         try:
             value = _query(bv, key)
         except Exception:
             continue
-        if value is not None:
+        if _present(value):
             result.append((key, value))
     return result
 
@@ -687,7 +744,7 @@ def _newer_report(bv: Any, raw: Any, exc: ParseError, *, backup: bool) -> LoadRe
 def _load_document(
     bv: Any, layout: _Layout, base: int | None, token: Any, store_args: dict[str, Any]
 ) -> tuple[WorkListStore, LoadReport]:
-    """The list kept as one document (the layout of earlier versions)."""
+    """The list kept as one document (the older single-document layout)."""
     raw = layout.legacy
     logger = get_logger(bv)
     cached = _cached(bv, layout, base)
@@ -821,7 +878,8 @@ def save_store(bv: Any, store: WorkListStore) -> None:
     Only the values of items that changed are written, values of deleted items are
     removed, and the index is rewritten when the order or the set of items changed;
     values that cannot be read are left alone.  A list still kept as one document
-    (earlier versions) is converted, and the document is kept as a backup.
+    (the older single-document layout) is converted, and the document is kept as a
+    backup.
     """
     layout = _read_layout(bv)
     _check_writable(bv, layout)
@@ -931,8 +989,10 @@ def _record(bv: Any, items: Iterable[WorkItem], origin: str) -> str:
     base = view_base(bv)
     revision = revision_of(listed, base)
     key = EXPORT_METADATA_PREFIX + revision
-    if _query(bv, key) is None:
-        bv.store_metadata(key, encode_document(listed, image_base=base, revision=revision))
+    if not _present(_query(bv, key)):
+        # Text as it is (not \u escapes): the size limit then matches the UTF-8 size of a
+        # JSON export, and read back as text it is limited by characters.
+        bv.store_metadata(key, encode_document(listed, image_base=base, revision=revision, ensure_ascii=False))
     entry = ExportEntry(revision, utc_now(), len(listed), origin)
     entries, dropped = remember(entries_before, entry)
     bv.store_metadata(EXPORTS_METADATA_KEY, encode_export_index(entries))
@@ -1316,14 +1376,22 @@ def sync_tags(
     are updated.  Addresses whose tags are already right are not touched.  The
     changes are not added to the undo history (see :func:`_untracked`), so Undo
     cannot make the tags disagree with the list; a cancelled synchronisation
-    reverts its changes.
+    reverts its changes.  ``is_cancelled`` is polled and ``progress(done, total)``
+    reported while the tags are read (the first half) and while they are changed
+    (the second half).
     """
     plan = plan_tags(items)
     if addresses is None:
         targets = sorted(set(plan) | _tagged_addresses(bv))
     else:
         targets = sorted({int(addr) for addr in addresses if isinstance(addr, int) and not isinstance(addr, bool)})
-    placements = {addr: _placement(bv, addr) for addr in targets}
+    placements: dict[int, _Placement] = {}
+    for index, addr in enumerate(targets):
+        if is_cancelled is not None and is_cancelled():
+            raise SyncCancelled("tag synchronisation cancelled")  # nothing was changed yet
+        if progress is not None:
+            progress(index, 2 * len(targets))
+        placements[addr] = _placement(bv, addr)
     pending = [addr for addr in targets if not placements[addr].matches(plan.get(addr, []))]
     pending_set = set(pending)
     unchanged = sum(1 for addr in targets if plan.get(addr) and addr not in pending_set)
@@ -1337,7 +1405,7 @@ def sync_tags(
             if is_cancelled is not None and is_cancelled():
                 raise SyncCancelled("tag synchronisation cancelled")
             if progress is not None:
-                progress(index, len(pending))
+                progress(len(pending) + index, 2 * len(pending))
             placement = placements[addr]
             if placement.data:
                 bv.remove_user_data_tags_of_type(addr, TAG_TYPE_NAME)
@@ -1432,18 +1500,66 @@ def read_items_file(
         raise ParseError(f"{name}: {exc}") from None
 
 
+_TEMPORARY_ATTEMPTS = 100
+_TEMPORARY_PREFIX = ".work-list-"
+_TEMPORARY_SUFFIX = ".tmp"
+
+
+def _create_temporary(directory: str) -> tuple[int, str]:
+    """Open a new temporary file in ``directory`` the way ``open(path, "wb")`` creates one.
+
+    Its permissions are 0o666 minus the umask (applied by the system), like any
+    file the user creates; ``tempfile.mkstemp`` would always make it 0o600.
+    ``O_EXCL`` guarantees that the returned name is a file this call created.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_CLOEXEC", 0)
+    for _ in range(_TEMPORARY_ATTEMPTS):
+        name = os.path.join(directory, f"{_TEMPORARY_PREFIX}{secrets.token_hex(8)}{_TEMPORARY_SUFFIX}")
+        try:
+            return os.open(name, flags, 0o666), name
+        except FileExistsError:
+            continue
+    raise AdapterError(f"cannot create a temporary file in {directory}")
+
+
+def _discard_temporary(path: str, directory: str) -> None:
+    """Delete the temporary file write_text_file created a moment ago, and nothing else.
+
+    This is the only place where Work List deletes a file; the allowlist in
+    tests/test_engineering_rules.py keeps it that way.  write_text_file calls it
+    only with the name _create_temporary returned for this very write (a new file,
+    thanks to ``O_EXCL``, never a file of the user).  As a second safeguard, a path
+    that is not directly inside ``directory`` or not named like such a temporary
+    file (``.work-list-<random>.tmp``) is left alone.
+    """
+    name = os.path.basename(path)
+    if os.path.dirname(path) != directory:
+        return
+    if not (name.startswith(_TEMPORARY_PREFIX) and name.endswith(_TEMPORARY_SUFFIX)):
+        return
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+
+
 def write_text_file(path: str, text: str, *, bom: bool = False) -> None:
-    """Write UTF-8 text atomically (temporary file in the same folder, then rename)."""
+    """Write UTF-8 text atomically (temporary file in the same folder, then rename).
+
+    A new file gets the permissions ``open`` would give it; a file that is replaced
+    keeps its permissions.
+    """
     directory = os.path.dirname(os.path.abspath(path))
     data = (UTF8_BOM if bom else b"") + text.encode("utf-8")
-    handle, temporary = tempfile.mkstemp(prefix=".work-list-", suffix=".tmp", dir=directory)
+    handle, temporary = _create_temporary(directory)
     try:
         with os.fdopen(handle, "wb") as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
+        if os.path.exists(path):
+            with contextlib.suppress(OSError):
+                shutil.copymode(path, temporary)
         os.replace(temporary, path)
     except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(temporary)
+        _discard_temporary(temporary, directory)  # only the file created above
         raise

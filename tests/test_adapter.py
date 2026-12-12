@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import threading
 
 import pytest
@@ -308,6 +309,27 @@ class TestStorage:
         view.store_metadata(adapter.BASE_METADATA_KEY, "[]")
         assert adapter.merge_candidates(view) == [] and adapter.export_revisions(view, [])[1] is None
 
+    def test_exports_are_remembered_as_text_not_escapes(self, view, monkeypatch):
+        from work_list.core import store as store_module
+
+        notes = "\u4e2d\u6587" * 150  # 900 bytes of UTF-8, 1800 characters as \\u escapes
+        items = [make_item(f"i{n}", notes=notes) for n in range(4)]
+        monkeypatch.setattr(store_module, "MAX_INPUT_BYTES", 6000)  # above the UTF-8 size, below the escaped one
+        revision = adapter.record_export(view, items)
+        stored = view.metadata_store[adapter.EXPORT_METADATA_PREFIX + revision]
+        assert "\u4e2d\u6587" in stored and len(stored.encode("utf-8")) <= 6000
+        (snapshot,) = adapter.merge_candidates(view)
+        assert snapshot.revision == revision and list(snapshot.items) == items
+
+    def test_an_oversized_export_index_is_started_again(self, view):
+        from work_list.core.reader import MAX_INDEX_LENGTH
+
+        view.store_metadata(adapter.EXPORTS_METADATA_KEY, "x" * (MAX_INDEX_LENGTH + 1))
+        assert adapter.merge_candidates(view) == []
+        assert bn.log.find("warn", "the list of recorded exports cannot be read (the export index is")
+        revision = adapter.record_export(view, [make_item("a")])  # exports are not blocked
+        assert [snapshot.revision for snapshot in adapter.merge_candidates(view)] == [revision]
+
     def test_relocate_incoming(self, view):
         from work_list.core.store import LoadResult
 
@@ -468,7 +490,31 @@ class TestTags:
     def test_progress(self, view):
         seen = []
         adapter.sync_tags(view, [make_item("a", addr=0x400100), make_item("b", addr=0x400101)], progress=lambda d, t: seen.append((d, t)))
-        assert seen == [(0, 2), (1, 2)]
+        assert seen == [(0, 4), (1, 4), (2, 4), (3, 4)]  # reading the tags fills the first half, changing them the second
+
+    def test_cancel_while_reading_the_tags(self, view, monkeypatch):
+        items = [make_item(f"i{n}", "T", addr=0x400100 + n) for n in range(20)]
+        placed = []
+        real = adapter._placement
+        monkeypatch.setattr(adapter, "_placement", lambda bv, addr: placed.append(addr) or real(bv, addr))
+        seen = []
+        with pytest.raises(adapter.SyncCancelled):
+            adapter.sync_tags(view, items, is_cancelled=lambda: len(placed) >= 5, progress=lambda d, t: seen.append(d))
+        assert len(placed) == 5 < len(items) and seen == [0, 1, 2, 3, 4]
+        assert _our_tags(view) == [] and view.forgotten_undo_states == 0  # nothing was changed
+
+    def test_cancel_while_changing_the_tags_reverts_them(self, view):
+        items = [make_item(f"i{n}", "T", addr=0x400100 + n) for n in range(5)]
+        calls = []
+
+        def cancelled():
+            calls.append(1)
+            return len(calls) > len(items) + 2  # after reading every tag and changing two addresses
+
+        with pytest.raises(adapter.SyncCancelled):
+            adapter.sync_tags(view, items, is_cancelled=cancelled)
+        assert len(calls) == len(items) + 3
+        assert _our_tags(view) == [] and view.transactions == 0 and view.forgotten_undo_states == 0
 
     def test_views_without_undo_transactions(self, view, monkeypatch):
         monkeypatch.setattr(view, "begin_undo_actions", None)
@@ -576,3 +622,57 @@ class TestFiles:
     def test_write_text_file_into_a_missing_folder(self, tmp_path):
         with pytest.raises(OSError):
             adapter.write_text_file(str(tmp_path / "nope" / "out.md"), "x")
+
+    def test_a_failing_write_leaves_no_temporary_file(self, tmp_path, monkeypatch):
+        (tmp_path / "out.json").write_text("previous", encoding="utf-8")
+        monkeypatch.setattr(adapter.os, "fsync", lambda fd: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            adapter.write_text_file(str(tmp_path / "out.json"), "new")
+        assert os.listdir(tmp_path) == ["out.json"]  # no .work-list-*.tmp left behind
+        assert (tmp_path / "out.json").read_text(encoding="utf-8") == "previous"  # the old file is intact
+
+    def test_only_its_own_temporary_file_can_be_discarded(self, tmp_path):
+        directory = str(tmp_path)
+        other = tmp_path / "other"
+        other.mkdir()
+        user_file = tmp_path / "notes.tmp"
+        elsewhere = other / ".work-list-0123456789abcdef.tmp"
+        own = tmp_path / ".work-list-0123456789abcdef.tmp"
+        for path in (user_file, elsewhere, own):
+            path.write_text("x", encoding="utf-8")
+        adapter._discard_temporary(str(user_file), directory)  # not named like a temporary file
+        adapter._discard_temporary(str(elsewhere), directory)  # not in the folder of this write
+        adapter._discard_temporary(str(tmp_path / "missing.json"), directory)
+        assert user_file.exists() and elsewhere.exists()
+        adapter._discard_temporary(str(own), directory)
+        assert not own.exists()
+        adapter._discard_temporary(str(own), directory)  # already gone: no error
+
+    def test_temporary_names_are_new_files(self, tmp_path, monkeypatch):
+        names = iter(["taken", "taken", "free"])
+        monkeypatch.setattr(adapter.secrets, "token_hex", lambda size: next(names))
+        (tmp_path / ".work-list-taken.tmp").write_text("someone else's", encoding="utf-8")
+        adapter.write_text_file(str(tmp_path / "out.txt"), "data")
+        assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "data"
+        assert (tmp_path / ".work-list-taken.tmp").read_text(encoding="utf-8") == "someone else's"
+        monkeypatch.setattr(adapter.secrets, "token_hex", lambda size: "taken")
+        with pytest.raises(adapter.AdapterError, match="cannot create a temporary file"):
+            adapter.write_text_file(str(tmp_path / "out.txt"), "other")
+        assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "data"
+        assert sorted(os.listdir(tmp_path)) == [".work-list-taken.tmp", "out.txt"]
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX file permissions")
+    def test_exports_get_the_usual_permissions(self, tmp_path):
+        previous = os.umask(0o022)
+        try:
+            new = tmp_path / "new.csv"
+            adapter.write_text_file(str(new), "x")
+            assert stat.S_IMODE(new.stat().st_mode) == 0o644  # like open(), not mkstemp's 0o600
+            shared = tmp_path / "shared.csv"
+            shared.write_text("old", encoding="utf-8")
+            shared.chmod(0o640)
+            adapter.write_text_file(str(shared), "new")
+            assert stat.S_IMODE(shared.stat().st_mode) == 0o640 and shared.read_text(encoding="utf-8") == "new"
+        finally:
+            os.umask(previous)
+        assert sorted(os.listdir(tmp_path)) == ["new.csv", "shared.csv"]

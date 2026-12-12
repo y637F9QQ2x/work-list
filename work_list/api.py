@@ -68,6 +68,7 @@ def _locked(bv: Any) -> Iterator[WorkListStore]:
         yield _plugin._load(bv)
     finally:
         lock.release()
+        _plugin._start_pending_tag_check(bv)  # a full tag check a save asked for runs in the background
 
 
 def items(bv: Any) -> list[WorkItem]:

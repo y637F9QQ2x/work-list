@@ -108,10 +108,11 @@ class TestTimestamps:
     @pytest.mark.parametrize(
         ("text", "expected"),
         [
-            # RFC 3339 section 5.8 examples.
-            ("1985-04-12T23:20:50.52Z", "1985-04-12T23:20:50Z"),
-            ("1996-12-19T16:39:57-08:00", "1996-12-20T00:39:57Z"),
-            ("1937-01-01T12:00:27.87+00:20", "1937-01-01T11:40:27Z"),
+            # RFC 3339 date-times (our own examples): fractional seconds, a negative offset
+            # that moves the date, and an offset with minutes only.
+            ("2019-06-30T22:10:05.25Z", "2019-06-30T22:10:05Z"),
+            ("2011-03-08T20:05:11-07:00", "2011-03-09T03:05:11Z"),
+            ("1952-07-15T09:15:42.375+00:45", "1952-07-15T08:30:42Z"),
             # Other ISO 8601 spellings.
             ("2026-11-29T12:00:00Z", "2026-11-29T12:00:00Z"),
             ("2026-11-29 12:00:00", "2026-11-29T12:00:00Z"),
@@ -136,7 +137,7 @@ class TestTimestamps:
     @pytest.mark.parametrize(
         "text",
         [
-            "1990-12-31T23:59:60Z",  # leap second: RFC 3339 allows it, datetime cannot hold it
+            "2016-12-31T23:59:60Z",  # leap second: RFC 3339 allows it, datetime cannot hold it
             "2025-02-29T00:00:00Z",
             "2026-13-01T00:00:00Z",
             "2026-00-10T00:00:00Z",

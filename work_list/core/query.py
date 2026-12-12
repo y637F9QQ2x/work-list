@@ -6,20 +6,22 @@ Examples::
     status:open priority:high+  open items of high or critical priority
     label:crypto label:"to check"
     owner:alice  owner:-        owned by alice / unassigned
+    owner:"none"                owned by someone called none (owner:none is unassigned)
     fn:DecryptBlob              items in a function whose name contains it
 
 Recognised fields: ``status`` (a status, ``open`` or ``closed``; several separated
 by commas), ``priority``/``prio`` (priorities separated by commas, ``high+``
-meaning high or above), ``owner``, ``label``/``tag`` (repeatable: all must match)
-and ``fn``/``function``.  Values may be double-quoted (``\\"`` and ``\\\\`` escape
-inside quotes).  A ``word:with:colons`` whose prefix is not a field name is an
+meaning high or above), ``owner`` (``-`` or ``none`` unquoted: unassigned),
+``label``/``tag`` (repeatable: all must match) and ``fn``/``function``.  Values may
+be double-quoted (``\\"`` and ``\\\\`` escape inside quotes); a quoted value is
+taken literally.  A ``word:with:colons`` whose prefix is not a field name is an
 ordinary search word.  Everything here is pure standard library code.
 """
 
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from .errors import ValidationError
 from .models import Priority, Status, describe
@@ -48,11 +50,15 @@ _UNASSIGNED = ("-", "none")
 
 def tokenize(text: str) -> list[tuple[str | None, str]]:
     """``(field or None, value)`` pairs; field names are lower-case canonical names."""
+    return [(field, value) for field, value, _ in _scan(text)]
+
+
+def _scan(text: str) -> Iterator[tuple[str | None, str, bool]]:
+    """``(field or None, value, quoted)``; ``quoted`` is True when the value had a quoted part."""
     if not isinstance(text, str):
         raise ValidationError(f"a search must be text, not {type(text).__name__}")
     if len(text) > MAX_SEARCH_LENGTH:
         raise ValidationError(f"the search is longer than {MAX_SEARCH_LENGTH} characters")
-    tokens: list[tuple[str | None, str]] = []
     pos, end = 0, len(text)
     while pos < end:
         if text[pos].isspace():
@@ -70,19 +76,20 @@ def tokenize(text: str) -> list[tuple[str | None, str]]:
             prefix = text[colon + 1 : pos]
         else:
             prefix = text[start:pos]
-        if pos < end and text[pos] == '"':
-            quoted, pos = _quoted(text, pos)
-            value = prefix + quoted
+        quoted = pos < end and text[pos] == '"'
+        if quoted:
+            part, pos = _quoted(text, pos)
+            value = prefix + part
             while pos < end and not text[pos].isspace():
                 value += text[pos]
                 pos += 1
         else:
             value = prefix
         if field is None:
-            tokens.extend((None, word) for word in value.split())
+            for word in value.split():
+                yield None, word, quoted
         else:
-            tokens.append((field, value))
-    return tokens
+            yield field, value, quoted
 
 
 def _quoted(text: str, pos: int) -> tuple[str, int]:
@@ -143,7 +150,7 @@ def parse_query(text: str) -> Filter:
     function: str | None = None
     labels: list[str] = []
     words: list[str] = []
-    for field, value in tokenize(text):
+    for field, value, quoted in _scan(text):
         if field is None:
             words.append(value)
         elif field == "status":
@@ -153,7 +160,9 @@ def parse_query(text: str) -> Filter:
         elif field == "owner":
             if owner is not None:
                 raise ValidationError("owner: may be given only once")
-            owner = "" if value.strip().lower() in _UNASSIGNED or not value.strip() else value
+            # owner:- and owner:none mean unassigned; quoted, they are owners of that name.
+            unassigned = not value.strip() or (not quoted and value.strip().lower() in _UNASSIGNED)
+            owner = "" if unassigned else value
         elif field == "label":
             if not value.strip():
                 raise ValidationError("label: needs a label")
@@ -174,8 +183,8 @@ def parse_query(text: str) -> Filter:
     )
 
 
-def _quote(value: str) -> str:
-    if value and not any(char.isspace() or char == '"' or char == "\\" for char in value):
+def _quote(value: str, *, always: bool = False) -> str:
+    if value and not always and not any(char.isspace() or char == '"' or char == "\\" for char in value):
         return value
     return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -192,7 +201,9 @@ def build_query(
     """Search text for the given criteria (the inverse of :func:`parse_query`).
 
     ``status`` and ``priority`` are raw values such as ``"open"`` or ``"high+"``;
-    ``owner`` None means any owner and ``""`` unassigned.
+    ``owner`` None means any owner and ``""`` unassigned.  An owner whose name is
+    one of the unassigned aliases (``-``, ``none``) is quoted, so it stays that
+    owner.
     """
     parts = []
     if status:
@@ -200,7 +211,10 @@ def build_query(
     if priority:
         parts.append("priority:" + _quote(priority))
     if owner is not None:
-        parts.append("owner:" + (_quote(owner) if owner.strip() else "-"))
+        if owner.strip():
+            parts.append("owner:" + _quote(owner, always=owner.strip().lower() in _UNASSIGNED))
+        else:
+            parts.append("owner:-")
     for label in labels:
         if not isinstance(label, str) or not label.strip():
             raise ValidationError(f"invalid label {describe(label)}")

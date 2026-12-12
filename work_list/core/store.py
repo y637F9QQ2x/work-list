@@ -700,6 +700,42 @@ def _document(items: Iterable[WorkItem], extras: Mapping[str, Any] | None = None
     return document
 
 
+def _dumps(value: Any, indent: int | None, ensure_ascii: bool) -> str:
+    if indent is None:
+        return json.dumps(value, ensure_ascii=ensure_ascii, separators=(",", ":"), allow_nan=False)
+    return json.dumps(value, ensure_ascii=ensure_ascii, indent=indent, allow_nan=False)
+
+
+def _dump_document(document: Mapping[str, Any], *, indent: int | None, ensure_ascii: bool) -> str:
+    """``json.dumps`` of a document whose last key is ``items``, one item at a time.
+
+    The result is byte-identical to ``json.dumps(document, ensure_ascii=...,
+    allow_nan=False)`` with ``separators=(",", ":")`` (``indent`` None) or with
+    ``indent``.  The C encoder holds the GIL for a whole call, so the items are
+    encoded one per call: no single call works on more than one item.  Anything
+    else (no trailing ``items`` list, an indent that is not a non-negative
+    integer) is encoded in one call.
+    """
+    keys = list(document)
+    entries = document.get("items") if keys and keys[-1] == "items" else None
+    regular = indent is None or (isinstance(indent, int) and not isinstance(indent, bool) and indent >= 0)
+    if not isinstance(entries, list) or not regular:
+        return _dumps(document, indent, ensure_ascii)
+    header = _dumps({key: document[key] for key in keys[:-1]}, indent, ensure_ascii)
+    if indent is None:
+        opening = "{" if header == "{}" else header[:-1] + ","
+        parts = [_dumps(entry, None, ensure_ascii) for entry in entries]
+        return opening + '"items":[' + ",".join(parts) + "]}"
+    step = " " * indent
+    opening = "{\n" if header == "{}" else header[:-2] + ",\n"
+    if not entries:
+        return opening + step + '"items": []\n}'
+    inner = "\n" + step * 2
+    # Encoded strings contain no raw line breaks, so every line break starts a new line.
+    parts = [step * 2 + _dumps(entry, indent, ensure_ascii).replace("\n", inner) for entry in entries]
+    return opening + step + '"items": [\n' + ",\n".join(parts) + "\n" + step + "]\n}"
+
+
 def encode_document(
     items: Iterable[WorkItem],
     *,
@@ -716,10 +752,7 @@ def encode_document(
     """
     extras = {"image_base": image_base, "revision": revision, "base_revision": base_revision}
     document = _document(items, extras)
-    if indent is None:
-        text = json.dumps(document, ensure_ascii=ensure_ascii, separators=(",", ":"), allow_nan=False)
-    else:
-        text = json.dumps(document, ensure_ascii=ensure_ascii, indent=indent, allow_nan=False)
+    text = _dump_document(document, indent=indent, ensure_ascii=ensure_ascii)
     size = len(text) if ensure_ascii else len(text.encode("utf-8"))
     if size > MAX_INPUT_BYTES:
         raise CapacityError(f"the work list document would be {size} bytes; the limit is {MAX_INPUT_BYTES}")
@@ -728,31 +761,62 @@ def encode_document(
 
 # ------------------------------------------------------------------ decoding
 
-# A string ends at its closing quote or, when unterminated, at the end of the text
-# (a final lone backslash included), so a match never fails once it has started.  A
-# pattern that could fail would make ``re.sub`` rescan the rest of the text from
-# every quote it fails at: quadratic time on input such as ``"\"\"\"...``.
-_JSON_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?\Z)', re.DOTALL)
-_NOT_BRACKET = re.compile(r"[^\[\]{}]+")
+_DEPTH_WINDOW = 1 << 20
+"""Characters one regular expression or ``find`` call of :func:`_check_depth` examines at most."""
+
+_BRACKET = re.compile(r"[\[\]{}]")
+# The rest of a string body: up to its closing quote, a backslash that is the last
+# character examined, or the end of the examined window.  The pattern matches the empty
+# string and its alternatives cannot overlap, so it never fails and never backtracks.
+_STRING_BODY = re.compile(r'[^"\\]*(?:\\.[^"\\]*)*', re.DOTALL)
 
 
 def _check_depth(text: str, limit: int) -> None:
     """Reject nesting deeper than ``limit`` before ``json`` recurses into it.
 
-    Runs in linear time.  Brackets after an unterminated string are not counted:
-    ``json`` stops with an error at that string before it reaches them.
+    Brackets inside strings do not count, and brackets after an unterminated string
+    are not counted either: ``json`` stops with an error at that string before it
+    reaches them.  The text is scanned in windows of :data:`_DEPTH_WINDOW`
+    characters (a string carries its state from one window to the next), so no
+    single regular expression call holds the GIL over a large input.  Runs in linear
+    time.
     """
-    skeleton = _NOT_BRACKET.sub("", _JSON_STRING.sub("", text))  # the brackets outside strings
-    if len(skeleton) <= limit:
-        return
+    window = _DEPTH_WINDOW
+    assert window >= 2, "a window must hold a backslash and the character it escapes"
+    size = len(text)
     depth = 0
-    for char in skeleton:
-        if char == "[" or char == "{":
-            depth += 1
-            if depth > limit:
-                raise ParseError(f"JSON nesting is deeper than {limit} levels")
+    in_string = False
+    pos = 0
+    while pos < size:
+        end = min(size, pos + window)
+        if not in_string:
+            quote = text.find('"', pos, end)
+            stop = end if quote < 0 else quote
+            for bracket in _BRACKET.finditer(text, pos, stop):
+                if bracket.group() in "[{":
+                    depth += 1
+                    if depth > limit:
+                        raise ParseError(f"JSON nesting is deeper than {limit} levels")
+                else:
+                    depth -= 1
+            if quote < 0:
+                pos = end
+            else:
+                pos = quote + 1
+                in_string = True
+            continue
+        body = _STRING_BODY.match(text, pos, end)
+        assert body is not None  # the pattern also matches the empty string
+        stop = body.end()
+        if stop == end:
+            pos = end
+        elif text[stop] == '"':
+            in_string = False
+            pos = stop + 1
+        elif end == size:
+            break  # an unterminated string that ends in a lone backslash
         else:
-            depth -= 1
+            pos = stop  # a backslash ends the window: the next window holds what it escapes
 
 
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

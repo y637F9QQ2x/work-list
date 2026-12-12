@@ -130,7 +130,13 @@ def test_entry_point_matches_the_required_shape():
     assert isinstance(second, ast.Expr) and isinstance(second.value, ast.Call) and second.value.func.id == "_r"
     (except_handler,) = handler.handlers
     assert isinstance(except_handler.type, ast.Name) and except_handler.type.id == "ImportError"
-    assert [type(node).__name__ for node in except_handler.body] == ["Pass"]
+    assert except_handler.name == "_exc"
+    # Only the ImportError of binaryninja itself is ignored; every other one is raised.
+    (check,) = except_handler.body
+    assert isinstance(check, ast.If) and not check.orelse
+    assert [type(node).__name__ for node in check.body] == ["Raise"] and check.body[0].exc is None
+    condition = ast.unparse(check.test)
+    assert "__package__" in condition and "binaryninja" in condition and "_exc.name" in condition
 
 
 def test_register_is_idempotent_by_flag():
@@ -160,7 +166,28 @@ DANGEROUS_MODULES = {
     "webbrowser",
     "asyncio",
 }
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork"}
+DANGEROUS_OS = {"system", "popen", "startfile", "fork", "remove", "unlink", "rmdir", "removedirs"}
+DANGEROUS_OS_PREFIXES = ("spawn", "exec")
+"""os.spawn* and os.exec* in all their variants."""
+DELETE_ALLOWED = {(os.path.join(PACKAGE, "bn_adapter.py"), "_discard_temporary")}
+"""The one function that may delete a file: the temporary file write_text_file itself created."""
+
+
+def _calls_by_function(tree: ast.AST):
+    """``(name of the innermost enclosing function or None, call)`` for every call."""
+    found = []
+
+    def visit(node: ast.AST, function: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, child.name)
+                continue
+            if isinstance(child, ast.Call):
+                found.append((function, child))
+            visit(child, function)
+
+    visit(tree, None)
+    return found
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
@@ -168,13 +195,31 @@ def test_no_dynamic_code_processes_or_network(path):
     tree = _tree(path)
     for level, module, _ in _imports(tree):
         assert level or module.split(".")[0] not in DANGEROUS_MODULES, f"{_rel(path)} imports {module}"
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            func = node.func
-            if isinstance(func, ast.Name):
-                assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
-            if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "os":
-                assert func.attr not in DANGEROUS_OS, f"{_rel(path)}:{node.lineno} calls os.{func.attr}"
+    for function, node in _calls_by_function(tree):
+        func = node.func
+        if isinstance(func, ast.Name):
+            assert func.id not in DANGEROUS_CALLS, f"{_rel(path)}:{node.lineno} calls {func.id}"
+        if not isinstance(func, ast.Attribute):
+            continue
+        is_os = isinstance(func.value, ast.Name) and func.value.id == "os"
+        if is_os and (func.attr in DANGEROUS_OS or func.attr.startswith(DANGEROUS_OS_PREFIXES)):
+            assert (path, function) in DELETE_ALLOWED and func.attr == "unlink", (
+                f"{_rel(path)}:{node.lineno} calls os.{func.attr} in {function}"
+            )
+        if not is_os:  # pathlib.Path.unlink, shutil.rmtree and the like
+            assert func.attr not in ("unlink", "rmtree", "rmdir"), f"{_rel(path)}:{node.lineno} deletes files"
+
+
+def test_the_delete_allowlist_is_used():
+    """The allowed deletion exists, is os.unlink, and sits in the allowlisted function only."""
+    ((path, name),) = DELETE_ALLOWED
+    calls = [
+        (function, node.func.attr)
+        for function, node in _calls_by_function(_tree(path))
+        if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "os"
+    ]
+    assert (name, "unlink") in calls
+    assert [entry for entry in calls if entry[1] in DANGEROUS_OS] == [(name, "unlink")]
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES + TEST_FILES, ids=_rel)

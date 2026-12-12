@@ -121,7 +121,16 @@ def test_two_installs_register_independently(package_name):
 
 def test_missing_binaryninja_is_tolerated(package_name, monkeypatch):
     monkeypatch.setitem(sys.modules, "binaryninja", None)
-    _load_root(package_name)  # the ImportError is swallowed by the entry point
+    _load_root(package_name)  # the ImportError of binaryninja is ignored by the entry point
+    assert bn.PluginCommand.registered == []
+
+
+def test_other_import_errors_are_raised(package_name, monkeypatch):
+    # A broken module of the plugin itself must not make it disappear silently.
+    monkeypatch.setitem(sys.modules, f"{package_name}.work_list.plugin", None)
+    with pytest.raises(ImportError) as raised:
+        _load_root(package_name)
+    assert raised.value.name == f"{package_name}.work_list.plugin"
     assert bn.PluginCommand.registered == []
 
 
@@ -131,6 +140,20 @@ def test_failed_setting_registration_is_logged(package_name, monkeypatch):
     assert len(bn.log.find("warn", "could not register the setting")) == len(_plugin(package_name).SETTINGS) == 4
     assert bn.log.find("warn", "could not register the setting work_list.defaultOwner")
     assert len(bn.PluginCommand.registered) == len(EXPECTED_COMMANDS)  # commands are still registered
+
+
+def test_a_second_installed_copy_logs_no_setting_warnings(package_name):
+    # Binary Ninja returns False for a setting that is already registered (by the first copy).
+    _load_root(package_name)
+    other = "installed_" + uuid.uuid4().hex[:12]
+    try:
+        _load_root(other)  # Settings keep the first copy's schema
+        assert not bn.log.find("warn", "could not register the setting")
+        assert set(bn.Settings.schema) == {key for key, _ in _plugin(package_name).SETTINGS}
+        assert _plugin(other)._REGISTERED is True
+    finally:
+        for key in [key for key in sys.modules if key == other or key.startswith(other + ".")]:
+            del sys.modules[key]
 
 
 def test_registered_callbacks_are_guarded(package_name, tmp_path):

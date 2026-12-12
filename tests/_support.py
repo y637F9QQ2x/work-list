@@ -108,6 +108,27 @@ def random_items(rng: random.Random, count: int) -> list[WorkItem]:
     return [random_item(rng, f"i{index:04d}") for index in range(count)]
 
 
+JSON_TOKENS = ['{', '}', '[', ']', ',', ':', '"', '\\', 'null', '2', '3', '-1', '"format"', '"schema"', '"item"',
+               '"ids"', '"work-list-item"', '"work-list-index"', '"image_base"', '"id"', '"title"', '"\\ud800"']
+"""Fragments inserted by :func:`json_mutations`."""
+
+
+def json_mutations(rng: random.Random, text: str, iterations: int = 2000):
+    """``iterations`` mutated copies of ``text``: inserted JSON fragments, deletions, random characters."""
+    for _ in range(iterations):
+        chars = list(text)
+        for _ in range(rng.randint(1, 4)):
+            position = rng.randrange(len(chars) + 1)
+            roll = rng.random()
+            if roll < 0.4:
+                chars[position:position] = rng.choice(JSON_TOKENS)
+            elif roll < 0.7 and chars:
+                del chars[position : position + rng.randint(1, 6)]
+            else:
+                chars[position:position] = chr(rng.randrange(0x30000))
+        yield "".join(chars)
+
+
 def mutate(rng: random.Random, item: WorkItem) -> WorkItem:
     """A copy of ``item`` with one to three random content changes."""
     from dataclasses import replace

@@ -28,7 +28,7 @@ class Metadata:
         elif isinstance(self.handle.value, list):
             yield from copy.deepcopy(self.handle.value)
         else:
-            raise TypeError("Metadata object doesn't support iteration")
+            raise TypeError("this metadata value is neither a list nor a key/value store")
 
     def __getitem__(self, key: Any) -> Any:
         return copy.deepcopy(self.handle.value[key])

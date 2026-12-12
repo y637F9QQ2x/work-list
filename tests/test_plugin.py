@@ -13,6 +13,7 @@ import binaryninja as bn
 from _support import make_item
 from work_list import bn_adapter as adapter
 from work_list import plugin as work_list_plugin
+from work_list.core.errors import CapacityError
 from work_list.core.exporters import from_csv, from_json, to_csv, to_json
 from work_list.core.models import Priority, Status
 from work_list.core.store import WorkListStore, encode_document
@@ -22,9 +23,11 @@ from work_list.core.store import WorkListStore, encode_document
 def plugin():
     work_list_plugin._register_settings()
     work_list_plugin._TAGS_CHECKED.clear()
+    work_list_plugin._TAGS_PENDING.clear()
     work_list_plugin._HINTED.clear()
     yield work_list_plugin
     work_list_plugin._TAGS_CHECKED.clear()
+    work_list_plugin._TAGS_PENDING.clear()
     work_list_plugin._HINTED.clear()
 
 
@@ -33,6 +36,12 @@ def no_qt(monkeypatch):
     """Make the Unicode choice dialog unavailable (as in headless Binary Ninja)."""
     monkeypatch.setitem(sys.modules, "PySide6", None)
     monkeypatch.setitem(sys.modules, "PySide6.QtWidgets", None)
+
+
+@pytest.fixture
+def ui_module(monkeypatch):
+    """A stand-in for binaryninjaui, which the Unicode choice dialog imports before PySide6."""
+    monkeypatch.setitem(sys.modules, "binaryninjaui", types.ModuleType("binaryninjaui"))
 
 
 def stored(bv) -> WorkListStore:
@@ -297,7 +306,7 @@ class TestEditing:
             "b2  [To do, Medium] caf\xe9 @ 0x400110 in main",
         ]
 
-    def test_non_latin_choices_use_the_unicode_dialog(self, plugin, view, monkeypatch):
+    def test_non_latin_choices_use_the_unicode_dialog(self, plugin, view, monkeypatch, ui_module):
         seen = {}
 
         class QInputDialog:
@@ -317,7 +326,7 @@ class TestEditing:
         assert stored(view).get("b2").title == "edited"
         assert not choice_calls()  # the charmap-encoded choice input was not used
 
-    def test_unicode_dialog_cancel_and_duplicates(self, plugin, monkeypatch):
+    def test_unicode_dialog_cancel_and_duplicates(self, plugin, monkeypatch, ui_module):
         calls = []
 
         class QInputDialog:
@@ -342,7 +351,23 @@ class TestEditing:
         bn.set_ui_enabled(False)
         assert plugin._qt_choice("p", "t", ["\u4e2d"]) is plugin._NOT_SHOWN
 
-    def test_failing_unicode_dialog_falls_back(self, plugin, monkeypatch):
+    def test_unicode_dialog_imports_binaryninjaui_before_pyside6(self, plugin, monkeypatch):
+        looked_up = []
+
+        class Widgets(types.ModuleType):
+            def __getattr__(self, name):  # only called for names the module lacks
+                looked_up.append(name)
+                raise AttributeError(name)
+
+        monkeypatch.setitem(sys.modules, "PySide6.QtWidgets", Widgets("PySide6.QtWidgets"))
+        monkeypatch.setitem(sys.modules, "binaryninjaui", None)  # not importable
+        assert plugin._qt_choice("p", "t", ["\u4e2d"]) is plugin._NOT_SHOWN
+        assert looked_up == []  # PySide6 was not touched without binaryninjaui
+        monkeypatch.setitem(sys.modules, "binaryninjaui", types.ModuleType("binaryninjaui"))
+        assert plugin._qt_choice("p", "t", ["\u4e2d"]) is plugin._NOT_SHOWN
+        assert "QInputDialog" in looked_up  # with binaryninjaui loaded, PySide6 comes next
+
+    def test_failing_unicode_dialog_falls_back(self, plugin, monkeypatch, ui_module):
         class QInputDialog:
             @staticmethod
             def getItem(*args):
@@ -612,6 +637,14 @@ class TestReports:
         assert "Addresses in the notes: [`0x400110`](binaryninja://?expr=0x400110)" in contents
         assert "... and 3 more items" in bn.reports[-1]["plaintext"]
 
+    def test_reports_cut_long_notes(self, plugin, view, monkeypatch):
+        monkeypatch.setattr(plugin, "REPORT_NOTE_LIMIT", 10)
+        put(view, make_item("a1", "Long", notes="x" * 50))
+        plugin.show_work_list(view)
+        contents = bn.reports[-1]["contents"]
+        assert "\n" + "x" * 10 + "\n" in contents and "x" * 11 not in contents
+        assert "... (40 more characters; export the list to read them)" in contents
+
     def test_show_open_items(self, plugin, view):
         put(view, make_item("a1", "Done", status="done"), make_item("b2", "Open"), make_item("c3", "Busy", status="in_progress"))
         plugin.show_open_items(view)
@@ -839,6 +872,18 @@ class TestBackgroundCommands:
         assert bn.log.find("info", "Sync Tags cancelled")
         assert not adapter.session_lock(view).locked()
 
+    def test_sync_tags_can_be_cancelled_while_reading_the_tags(self, plugin, view, monkeypatch):
+        put(view, *[make_item(f"i{n:02d}", "T", addr=0x400100 + n) for n in range(40)])
+        placed = []
+        real = adapter._placement
+        monkeypatch.setattr(adapter, "_placement", lambda bv, addr: placed.append(addr) or real(bv, addr))
+        bn.BackgroundTaskThread.cancel_after_updates = 3
+        plugin.sync_tags_command(view)
+        task = bn.BackgroundTaskThread.started[-1]
+        assert bn.log.find("info", "Sync Tags cancelled") and our_tags(view) == [] and not bn.message_boxes
+        assert len(placed) == 3 < 40  # cancelled before every tag was read
+        assert task.progress_history[1:] == [f"Work List: updating tags ({percent}%)" for percent in (0, 1, 2)]
+
     def test_busy(self, plugin, view):
         lock = adapter.session_lock(view)
         lock.acquire()
@@ -915,6 +960,214 @@ class TestBackgroundCommands:
         plugin.EXPORT_COMMANDS["json"](view)
         assert last_box()["icon"] == bn.MessageBoxIcon.ErrorIcon and "Export JSON" in last_box()["text"]
         assert adapter.merge_candidates(view) == []  # nothing written, nothing remembered
+        assert not adapter.session_lock(view).locked()
+
+    def test_export_is_cancellable_and_reports_progress(self, plugin, view, tmp_path):
+        put(view, make_item("a1", "A"))
+        writes = len(view.metadata_writes)
+        bn.BackgroundTaskThread.cancel_after_updates = 1
+        bn.queue_answers("get_save_filename_input", str(tmp_path / "out.json"))
+        plugin.EXPORT_COMMANDS["json"](view)
+        task = bn.BackgroundTaskThread.started[-1]
+        assert task.can_cancel is True and task.progress_history[1] == "Work List: exporting JSON (loading)"
+        assert bn.log.find("info", "Export JSON cancelled") and not bn.message_boxes
+        assert list(tmp_path.iterdir()) == []  # no file
+        assert len(view.metadata_writes) == writes and adapter.EXPORTS_METADATA_KEY not in view.metadata_store
+        assert not adapter.session_lock(view).locked()
+        bn.BackgroundTaskThread.cancel_after_updates = None
+        bn.queue_answers("get_save_filename_input", str(tmp_path / "out.md"))
+        plugin.EXPORT_COMMANDS["markdown"](view)
+        phases = [text.split("(")[-1] for text in bn.BackgroundTaskThread.started[-1].progress_history[1:]]
+        assert phases == ["loading)", "looking up functions)", "encoding)", "writing)"]
+
+    def test_an_export_too_large_to_remember_is_still_written(self, plugin, view, tmp_path, monkeypatch):
+        put(view, make_item("a1", "A"))
+        monkeypatch.setattr(adapter, "record_export", lambda bv, items: (_ for _ in ()).throw(CapacityError("too big")))
+        path = tmp_path / "big.csv"
+        bn.queue_answers("get_save_filename_input", str(path))
+        plugin.EXPORT_COMMANDS["csv"](view)
+        assert path.exists() and from_csv(path.read_bytes()) == [make_item("a1", "A")]
+        box = last_box()
+        assert box["icon"] == bn.MessageBoxIcon.WarningIcon
+        assert f"Exported 1 work item to {path}." in html.unescape(box["text"])
+        assert "too large to be remembered as a merge base" in box["text"]
+        assert bn.log.find("warn", "will not treat missing items as deleted")
+
+
+class TestCommandsRunInTasks:
+    """Import, Refresh Function Links and Remove Done Items work in background tasks."""
+
+    @staticmethod
+    def _hold_tasks(monkeypatch):
+        """Started tasks are recorded but not run, as if they were still running in the background."""
+        held = []
+        monkeypatch.setattr(bn.BackgroundTaskThread, "start", lambda self: held.append(self))
+        return held
+
+    @staticmethod
+    def _finish(held):
+        while held:
+            held.pop(0).run()  # a task that saved starts the automatic tag check: it is run as well
+
+    def test_commands_return_while_their_task_holds_the_lock(self, plugin, view, tmp_path, monkeypatch):
+        put(view, make_item("a1", "Open", addr=0x400110), make_item("b2", "Done", addr=0x400120, status="done"))
+        held = self._hold_tasks(monkeypatch)
+        lock = adapter.session_lock(view)
+
+        def import_new():
+            bn.queue_answers("get_open_filename_input", _write(tmp_path, "in.json", to_json([make_item("n1", "New")])))
+            plugin.import_items(view)
+
+        def remove_done():
+            bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+            plugin.remove_done_items(view)
+
+        for command, task_type in (
+            (import_new, plugin._ImportTask),
+            (lambda: plugin.refresh_function_links(view), plugin._RefreshLinksTask),
+            (remove_done, plugin._RemoveDoneTask),
+        ):
+            command()
+            assert len(held) == 1 and isinstance(held[0], task_type) and held[0].can_cancel
+            assert lock.locked()  # the command returned; its task owns the lock until it ends
+            plugin.sync_tags_command(view)  # meanwhile, another command is refused
+            assert "still running" in last_box()["text"] and len(held) == 1
+            self._finish(held)
+            assert not lock.locked()
+        assert stored(view).ids() == ["a1", "n1"] and stored(view).get("a1").func_addr == 0x400100
+
+    @pytest.mark.parametrize("command", ["Import Items", "Refresh Function Links", "Remove Done Items"])
+    def test_cancelled_tasks_change_nothing(self, plugin, view, tmp_path, command):
+        put(view, make_item("a1", "Open", addr=0x400110), make_item("b2", "Done", status="done"))
+        writes = list(view.metadata_writes)
+        bn.BackgroundTaskThread.cancel_after_updates = 1
+        if command == "Import Items":
+            bn.queue_answers("get_open_filename_input", _write(tmp_path, "in.json", to_json([make_item("n1", "New")])))
+            plugin.import_items(view)
+        elif command == "Refresh Function Links":
+            plugin.refresh_function_links(view)
+        else:
+            bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+            plugin.remove_done_items(view)
+        assert bn.log.find("info", f"{command} cancelled")
+        assert view.metadata_writes == writes and stored(view).ids() == ["a1", "b2"]
+        assert stored(view).get("a1").func_addr is None and adapter.list_backups(view) == []
+        assert not adapter.session_lock(view).locked()
+
+    def test_remove_done_items_releases_the_lock_after_asking(self, plugin, view):
+        put(view, make_item("a1", "Done", status="done"))
+        plugin.remove_done_items(view)  # declined
+        assert not adapter.session_lock(view).locked() and not bn.BackgroundTaskThread.started
+        put(view, make_item("a1", "Open"))
+        plugin.remove_done_items(view)  # nothing to remove
+        assert not adapter.session_lock(view).locked() and "There are no done" in last_text()
+
+    def test_the_first_save_checks_every_tag_after_the_lock_is_released(self, plugin, view, monkeypatch):
+        put(view, make_item("old", "Untagged so far", addr=0x400210))
+        adapter.sync_tags(view, [make_item("gone", "Stale", addr=0x400300)])
+        locked_when_started = []
+        real_start = plugin._start
+
+        def spy(factory, bv):
+            locked_when_started.append(adapter.session_lock(bv).locked())
+            real_start(factory, bv)
+
+        monkeypatch.setattr(plugin, "_start", spy)
+        bn.queue_answers("get_form_input", form(title="New"), form(title="Later"))
+        plugin.add_item_here(view, 0x400110)
+        assert locked_when_started == [False]  # started once, after the command released the lock
+        (task,) = bn.BackgroundTaskThread.started
+        assert isinstance(task, plugin._SyncTagsTask) and task.automatic and task.can_cancel
+        assert [addr for addr, _ in our_tags(view)] == [0x400110, 0x400210]  # the stale tag is gone
+        assert plugin._first_tag_check(view) is False and not bn.message_boxes
+        assert bn.log.find("info", "checked every Work List tag")
+        plugin.add_item_here(view, 0x400120)
+        assert len(bn.BackgroundTaskThread.started) == 1  # later saves update their own addresses only
+        assert [addr for addr, _ in our_tags(view)] == [0x400110, 0x400120, 0x400210]
+
+    def test_a_failed_full_tag_check_is_tried_again_with_the_next_save(self, plugin, view, monkeypatch):
+        real = adapter.sync_tags
+
+        def full_check_fails(bv, items, addresses=None, **kwargs):
+            if addresses is None:
+                raise RuntimeError("tag API failed")
+            return real(bv, items, addresses, **kwargs)
+
+        monkeypatch.setattr(adapter, "sync_tags", full_check_fails)
+        bn.queue_answers("get_form_input", form(title="One"), form(title="Two"))
+        plugin.add_item_here(view, 0x400110)
+        assert "Sync Tags failed unexpectedly: tag API failed" in last_box()["text"]
+        assert plugin._first_tag_check(view) is True  # a failed check is not marked done
+        monkeypatch.setattr(adapter, "sync_tags", real)
+        plugin.add_item_here(view, 0x400120)
+        assert plugin._first_tag_check(view) is False
+        assert [addr for addr, _ in our_tags(view)] == [0x400110, 0x400120]
+        assert not adapter.session_lock(view).locked()
+
+    def test_a_busy_session_keeps_the_tag_check_pending(self, plugin, view):
+        put(view, make_item("a1", "Open", addr=0x400110))
+        store = stored(view)
+        lock = adapter.session_lock(view)
+        lock.acquire()
+        try:
+            plugin._save(view, store, [0x400110])
+            plugin._start_pending_tag_check(view)  # another operation holds the lock
+            assert plugin._first_tag_check(view) is True and adapter._session_id(view) in plugin._TAGS_PENDING
+        finally:
+            lock.release()
+        plugin._start_pending_tag_check(view)
+        assert plugin._first_tag_check(view) is False and not plugin._TAGS_PENDING
+        plugin._TAGS_PENDING.add(adapter._session_id(view))
+        plugin._forget_tag_check(view)  # the setting was turned off: no automatic check is due
+        assert not plugin._TAGS_PENDING
+
+
+class TestBackupFailuresChangeNothing:
+    """Merge, restore and clean-up replace the list only after the backup they promise was made."""
+
+    @staticmethod
+    def _no_backups(monkeypatch):
+        def refuse(*args):
+            raise CapacityError("the backup would be too large")
+
+        monkeypatch.setattr(adapter, "backup_document", refuse)
+
+    def test_merge_changes(self, plugin, view, tmp_path, monkeypatch):
+        base = [make_item("keep", "Keep"), make_item("gone", "Delete me")]
+        put(view, *base)
+        adapter.save_base(view, base)
+        bn.queue_answers("get_open_filename_input", _write(tmp_path, "t.json", to_json([base[0], make_item("new", "New")])))
+        bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+        self._no_backups(monkeypatch)
+        writes = list(view.metadata_writes)
+        plugin.merge_changes(view)
+        assert last_box()["icon"] == bn.MessageBoxIcon.ErrorIcon
+        assert "Merge Changes: could not back up the stored work list" in last_box()["text"]
+        assert "nothing was changed" in last_box()["text"]
+        assert view.metadata_writes == writes and stored(view).ids() == ["keep", "gone"]
+
+    def test_restore_backup(self, plugin, view, monkeypatch):
+        put(view, make_item("old", "Old"))
+        adapter.backup_current(view)
+        put(view, make_item("new", "New"))
+        bn.queue_answers("get_choice_input", 0, 1)  # the backup, replace the list
+        bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+        self._no_backups(monkeypatch)
+        writes = list(view.metadata_writes)
+        plugin.restore_backup(view)
+        assert last_box()["icon"] == bn.MessageBoxIcon.ErrorIcon
+        assert "Restore Backup: could not back up the stored work list" in last_box()["text"]
+        assert view.metadata_writes == writes and stored(view).ids() == ["new"]
+
+    def test_remove_done_items(self, plugin, view, monkeypatch):
+        put(view, make_item("a1", "Open"), make_item("b2", "Done", status="done"))
+        bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+        self._no_backups(monkeypatch)
+        writes = list(view.metadata_writes)
+        plugin.remove_done_items(view)
+        assert last_box()["icon"] == bn.MessageBoxIcon.ErrorIcon
+        assert "Remove Done Items: could not back up the stored work list" in last_box()["text"]
+        assert view.metadata_writes == writes and stored(view).ids() == ["a1", "b2"]
         assert not adapter.session_lock(view).locked()
 
 
@@ -1056,7 +1309,7 @@ class TestMerge:
         base = self._setup(view)
         put(view, base[0], make_item("edit", "Mine", addr=0x400110), base[2])
         remote = [base[0], make_item("edit", "Theirs", addr=0x400130), base[2]]
-        plugin._first_tag_check(view)  # this session already checked every tag
+        plugin._mark_tags_checked(view)  # this session already checked every tag
         bn.queue_answers("get_open_filename_input", _write(tmp_path, "theirs.json", to_json(remote)))
         bn.queue_answers("get_choice_input", 1)
         bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
@@ -1321,6 +1574,18 @@ class TestSidebarRows:
         rows, status = plugin.sidebar_rows(view)
         assert rows == [] and "The stored work list cannot be read" in status
 
+    def test_rows_are_filtered_from_data_read_once(self, plugin, view, monkeypatch):
+        put(view, make_item("a1", "Open", addr=0x400110), make_item("b2", "Done", status="done"))
+        data = plugin.sidebar_data(view)
+        assert data.functions == {"a1": "main", "b2": ""} and data.problem is None and data.message is None
+        monkeypatch.setattr(adapter, "load_store", lambda *args, **kwargs: pytest.fail("the list was read again"))
+        monkeypatch.setattr(adapter, "function_names", lambda *args, **kwargs: pytest.fail("functions were looked up"))
+        rows, status = plugin.sidebar_filter(data, "fn:main", open_only=False)
+        assert [row.item_id for row in rows] == ["a1"] and status == "1 of 2 work items shown"
+        assert [row.item_id for row in plugin.sidebar_filter(data, "", open_only=False)[0]] == ["a1", "b2"]
+        assert plugin.sidebar_filter(data, "status:bogus")[1].startswith("Search: unknown status")
+        assert plugin.sidebar_filter(plugin.SidebarData(message="why"), "x") == ([], "why")
+
     def test_sidebar_needs_the_ui(self, plugin):
         bn.set_ui_enabled(False)
         assert plugin._register_sidebar() is False
@@ -1413,6 +1678,7 @@ class TestGuardsAndHelpers:
         for session in range(plugin._CACHE_LIMIT + 3):
             bv = bn.FakeBinaryView(b"")
             assert plugin._first_tag_check(bv) is True
+            plugin._mark_tags_checked(bv)
             assert plugin._first_tag_check(bv) is False
         assert len(plugin._TAGS_CHECKED) <= plugin._CACHE_LIMIT
 

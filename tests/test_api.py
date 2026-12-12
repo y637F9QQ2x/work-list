@@ -20,8 +20,10 @@ from work_list.core.store import WorkListStore
 def settings():
     plugin._register_settings()
     plugin._TAGS_CHECKED.clear()
+    plugin._TAGS_PENDING.clear()
     yield
     plugin._TAGS_CHECKED.clear()
+    plugin._TAGS_PENDING.clear()
 
 
 def _tags(bv):

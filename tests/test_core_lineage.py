@@ -11,6 +11,7 @@ from _support import make_item
 from work_list.core.errors import ParseError
 from work_list.core.lineage import (
     EXPORT_INDEX_FORMAT,
+    MAX_INDEX_LENGTH,
     MAX_SNAPSHOTS,
     BaseChoice,
     BaseSnapshot,
@@ -238,6 +239,21 @@ class TestExportIndex:
     def test_invalid_indexes(self, value, message):
         with pytest.raises(ParseError, match=message):
             decode_export_index(value)
+
+    def test_oversized_indexes_are_refused_before_parsing(self, monkeypatch):
+        from work_list.core import lineage as lineage_module
+
+        assert MAX_INDEX_LENGTH == 1 << 20
+        monkeypatch.setattr(lineage_module, "parse_json", lambda text: pytest.fail("parsed"))
+        with pytest.raises(ParseError, match=f"the export index is {MAX_INDEX_LENGTH + 1} characters long; the limit"):
+            decode_export_index(" " * (MAX_INDEX_LENGTH + 1))
+        with pytest.raises(ParseError, match=f"the export index is {MAX_INDEX_LENGTH + 1} bytes long; the limit"):
+            decode_export_index(b" " * (MAX_INDEX_LENGTH + 1))
+        with pytest.raises(ParseError, match="limit"):
+            decode_export_index(bytearray(b"\xff" * (MAX_INDEX_LENGTH + 1)))  # refused before decoding
+        monkeypatch.undo()
+        text = encode_export_index([ExportEntry("a" * 32, "2026-01-01T00:00:00Z", 3, "merge")])
+        assert decode_export_index(text.ljust(MAX_INDEX_LENGTH)) == [ExportEntry("a" * 32, "2026-01-01T00:00:00Z", 3, "merge")]
 
     def test_remember_keeps_the_newest_merge(self):
         merged = ExportEntry("0" * 32, origin="merge")

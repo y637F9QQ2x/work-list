@@ -7,6 +7,21 @@ document - inside the Binary Ninja database. Each item can point at an address a
 its function, so the list travels with the `.bndb` file and every item leads back to
 the code it is about.
 
+## Installation
+
+- **Extension Manager:** `Plugins > Manage Extensions`, search for `Work List` and
+  install it (once it is listed there).
+- **Manually:** clone or unpack this repository into the Binary Ninja user plugin
+  folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+
+  ```
+  git clone https://github.com/y637F9QQ2x/work-list
+  ```
+
+The folder name does not matter. Work List requires Binary Ninja build 10601 or newer
+with Python 3 (3.10 or newer); there are no dependencies beyond the Python standard
+library.
+
 ## Where to find it
 
 - **Menus:** every command is under **Plugins > Work List** in the main menu and in
@@ -73,9 +88,11 @@ Saving an edit that changes nothing does not touch the item or its `Updated` tim
 - `Set Status of Items in Function...` (function) changes the status of every item of
   the function at once (with a confirmation when more than one item changes).
 - `Remove Done Items...` deletes every done and won't-fix item after a confirmation;
-  the list before the clean-up is kept as a backup.
+  the list before the clean-up is kept as a backup (if that backup cannot be made,
+  nothing is deleted). The backup and the deletion run in a cancellable background task.
 - `Refresh Function Links` recomputes the function of every item from its address
-  (after functions were created, removed or changed, or for imported items).
+  (after functions were created, removed or changed, or for imported items), in a
+  cancellable background task.
 
 If a form entry is invalid (for example an empty title or a label with `;`), the form
 opens again with everything you typed and the problem named at the top. Deleting asks
@@ -113,8 +130,9 @@ New items get the owner and priority from the settings below.
   address tag of that function, so it is shown inline in disassembly, graph and IL
   views and listed with the function's tags; outside functions it is a data tag. With
   the setting `work_list.tagOpenItems` (on by default) the tags are updated after
-  every change made with Work List; the first change in a session, and the first
-  change after the setting was off, also checks every other tag.
+  every change made with Work List; after the first change in a session, and the first
+  change after the setting was off, a background task also checks every other tag
+  (until that check has succeeded, the next change starts it again).
 - Tag changes made by Work List are not part of Binary Ninja's undo history, just like
   the changes of the list itself, so `Undo` never brings back tags of items that were
   changed or deleted, and never removes tags of items that are still open.
@@ -125,22 +143,32 @@ New items get the owner and priority from the settings below.
 
 **Export, import and merge**
 
-- `Export\CSV...`, `Export\JSON...` and `Export\Markdown...` write the whole list to a
-  file (in a background task; the file is written to a temporary file first and then
-  renamed). An export never changes what a later merge treats as deleted: CSV and JSON
-  exports are only *remembered* as possible merge bases (see [Merging](#merging)).
+- `Plugins > Work List > Export > CSV...`, `Plugins > Work List > Export > JSON...` and
+  `Plugins > Work List > Export > Markdown...` write the whole list to a file (in a
+  cancellable background task; the file is written to a temporary file first and then
+  renamed, so cancelling or a failed write leaves an existing file as it was). A new
+  file gets the usual permissions (the umask applies on Linux and macOS); a file that
+  is replaced keeps its permissions. An export never changes what a later merge treats
+  as deleted: CSV and JSON exports are only *remembered* as possible merge bases (see
+  [Merging](#merging)); a list too large to be remembered is still exported, and the
+  message says so.
 - `Import Items...` reads a Work List JSON or CSV file and adds the items whose ids are
-  not in the list yet. Existing items are never changed; the message says how many
-  were already present and how many have the same id but different content. Items of
-  a CSV file without a `func_addr` column get the function that contains their address,
-  and the addresses of a CSV file that comes from a list exported before the view was
-  rebased are moved to the current image base (see [Merging](#merging)).
+  not in the list yet (in a cancellable background task). Existing items are never
+  changed; the message says how many were already present and how many have the same
+  id but different content. Items of a CSV file without a `func_addr` column get the
+  function that contains their address, and the addresses of a CSV file that comes
+  from a list exported before the view was rebased are moved to the current image base
+  (see [Merging](#merging)).
 - `Merge Changes...` performs a three-way merge of a JSON or CSV file into the list
   (see [Merging](#merging)).
 - `Restore Backup...` brings back items from a backup: either only the items that are
   missing from the list, or the whole backed-up list (the current list is backed up
-  first). Each backup is listed with the time it was made and why (for example
+  first; if that backup cannot be made, the list is not replaced). Each backup is
+  listed with the time it was made and why (for example
   `Backup 1 (newest, 2026-01-31 12:00:00 UTC, before merging theirs.json): 12 items: ...`).
+
+While one of these background tasks runs, other Work List commands on the same file are
+refused with a message; they can be run again when it has finished.
 
 ## Sidebar
 
@@ -166,11 +194,12 @@ labels, status or priority (values and display names such as `in progress` or
 | `status:open` | to do or in progress (`closed`: done or won't fix; or `todo`, `in_progress`, `done`, `wontfix`; several separated by commas) |
 | `priority:high+` | high or critical (`priority:low,medium`: one of these; alias `prio:`) |
 | `label:crypto` | carries the label (repeat for several; alias `tag:`) |
-| `owner:alice` | owned by alice (`owner:-`: unassigned) |
+| `owner:alice` | owned by alice (`owner:-` or `owner:none`: unassigned; `owner:"none"`: the owner named none) |
 | `fn:Decrypt` | in a function whose name contains `Decrypt` (alias `function:`) |
 
-Values with spaces are written in double quotes (`label:"to check"`). A word with a
-colon whose prefix is not one of these names (such as `a:b`) is an ordinary word.
+Values with spaces are written in double quotes (`label:"to check"`); a quoted value is
+taken literally. A word with a colon whose prefix is not one of these names (such as
+`a:b`) is an ordinary word.
 
 ## File formats
 
@@ -299,12 +328,14 @@ the function containing `addr`, owner and priority to the settings.
 
 ## Settings
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `work_list.defaultOwner` | empty | Owner filled in for new items, and whose items `Show My Items` lists. |
-| `work_list.defaultPriority` | `medium` | Priority preselected for new items. |
-| `work_list.tagOpenItems` | on | Keep the "Work List" tags at the addresses of open items up to date after every change (not part of the undo history). |
-| `work_list.csvFormulaGuard` | on | Add (on export) and remove (on import) the apostrophe in front of CSV cells that could be evaluated as formulas. |
+The settings are in **Settings > Work List**.
+
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `work_list.defaultOwner` | Default Owner | empty | Owner filled in for new items, and whose items `Show My Items` lists. |
+| `work_list.defaultPriority` | Default Priority | `medium` | Priority preselected for new items. |
+| `work_list.tagOpenItems` | Update Tags Automatically | on | Keep the "Work List" tags at the addresses of open items up to date after every change (not part of the undo history). |
+| `work_list.csvFormulaGuard` | Protect CSV Cells From Formula Evaluation | on | Add (on export) and remove (on import) the apostrophe in front of CSV cells that could be evaluated as formulas. |
 
 ## Storage and robustness
 
@@ -319,7 +350,7 @@ remembered exports and other plugins' metadata do not slow the commands down. Ot
 token rewritten by every save that changed something, so menus can tell whether the
 list changed without reading it), `work_list.exports` and
 `work_list.export.<revision>` (the remembered exports and merged files, whole lists),
-`work_list.base` (the merge base of Work List 1.0, still used),
+`work_list.base` (a merge base in an older single-document layout, still read),
 `work_list.document.backup` with `.1` to `.7` (backups, newest first) and
 `work_list.backups` (when and why each backup was made).
 
@@ -328,12 +359,11 @@ list changed without reading it), `work_list.exports` and
   added, edited or deleted on either side are all kept. The item values decide which
   items exist; an item whose place in the order was lost in the merge is listed after
   the others (oldest first) until the next change writes the order again.
-- Earlier versions of Work List stored the whole list as one JSON document under
-  `work_list.document`. Such a list is read as before and stored one value per item
-  with the next change; the document is kept as a backup. Versions that only know the
-  single document do not see a list stored per item; a document they write next to it
-  is kept as a backup (`Restore Backup...` brings its items back) and removed with the
-  next change.
+- A list stored as one JSON document under `work_list.document` (an older layout) is
+  read as before and stored one value per item with the next change; the document is
+  kept as a backup. Tools that only know the single document do not see a list stored
+  per item; a document written next to it is kept as a backup (`Restore Backup...`
+  brings its items back) and removed with the next change.
 - Documents and item values carry a schema number. Schema 1 documents
   (`{"version": 1, ...}` with the item fields `address`, `function`, `state`, a
   numeric `priority` from 1 to 4, `assignee`, comma-separated `tags`, `note` and a Unix
@@ -348,12 +378,17 @@ list changed without reading it), `work_list.exports` and
   report say so. The values that cannot be read are left unchanged in the database -
   no save overwrites or removes them - and a copy is kept as a backup. A list stored
   as one document that cannot be read completely is copied to a backup before it is
-  replaced. Lists replaced by a merge, a clean-up or a restore are backed up as well;
-  the eight newest distinct backups are kept, and `Restore Backup...` reads them.
+  replaced. Lists replaced by a merge, a clean-up or a restore are backed up as well
+  (when that backup cannot be made, the list is left as it is and the command says
+  so); the eight newest distinct backups are kept, and `Restore Backup...` reads them.
+  A stored value that Binary Ninja itself cannot convert is treated like a value that
+  cannot be read.
 - Input is limited to 64 MiB, 100000 items, a JSON nesting depth of 32, 24-digit
-  integers, 64 CSV columns and 65536 characters per CSV field; duplicate JSON keys,
-  `NaN` and `Infinity` are rejected. Invalid input produces an error message, not a
-  crash.
+  integers, 64 CSV columns and 65536 characters per CSV field (stored lists of exports
+  and backups to 1 MiB); duplicate JSON keys, `NaN` and `Infinity` are rejected.
+  Invalid input produces an error message, not a crash. Reports show at most 2000
+  characters of each item's notes and stop adding notes after about two million
+  characters (the export keeps everything).
 - Commands that change the list hold a per-file lock; a second command started while
   one is running is refused with a message.
 - Choice lists with characters outside Latin-1 (Japanese, Chinese, Cyrillic titles...)
@@ -361,11 +396,60 @@ list changed without reading it), `work_list.exports` and
   fall back to Binary Ninja's choice input with `\uXXXX` escapes, and each entry also
   shows the id, status, priority, address, function and labels.
 
-Known limits: an item changed by two analysts at the same time keeps one side's version
-when collaboration snapshots are merged (Binary Ninja merges per key, not per field);
-exchange JSON files with `Merge Changes...` to merge such items field by field. Work
-List changes, and the tag changes Work List makes, are not part of Binary Ninja's undo
-history.
+## Limitations
+
+- An item changed by two analysts at the same time keeps one side's version when
+  collaboration snapshots are merged (Binary Ninja merges per key, not per field);
+  exchange JSON files with `Merge Changes...` to merge such items field by field.
+- Work List changes, and the tag changes Work List makes, are not part of Binary
+  Ninja's undo history.
+- `Merge Changes...` and `Restore Backup...` ask their questions between their steps
+  and do their work in the command itself rather than in a background task, so
+  merging a very large file or restoring a very large backup makes Binary Ninja wait
+  until they have finished.
+- Reports list at most 2000 items and shorten long notes (see above); export the list
+  to read everything. Markdown exports cannot be imported.
+- CSV files carry no image base: use JSON between copies loaded at different image
+  bases (see [Merging](#merging)).
+
+## Prior art
+
+Work List is a modest helper built on ideas and tools that others created before it,
+and it owes them sincere thanks:
+
+- Jordan Wiens of Vector 35 described the idea in the Binary Ninja
+  [work-list feature request](https://github.com/Vector35/binaryninja-api/issues/2373):
+  collect functions, cross-references, tags and notes in a list, check them off, and
+  save the list in the database. Work List is an independent, partial attempt at that
+  request as an extension, not the feature Vector 35 may build.
+- Binary Ninja's own [tags and bookmarks](https://docs.binary.ninja/guide/index.html#tagsbookmarks)
+  (Vector 35) already mark and list addresses of interest. The tags Work List sets are
+  ordinary Binary Ninja tags, and the extension relies on that API throughout.
+- [binaryninja-bookmarks](https://github.com/joshwatson/binaryninja-bookmarks) by Josh
+  Watson (MIT license, now archived) brought bookmarks to Binary Ninja before tags were
+  built in.
+- [Notepad](https://github.com/jonpalmisc/bn-notepad) by Jon Palmisciano (MIT license,
+  now archived) keeps free-form notes inside Binary Ninja.
+- [Ghidra](https://github.com/NationalSecurityAgency/ghidra) by the National Security
+  Agency (Apache-2.0) has a Bookmarks window with note bookmarks and categories, and
+  [IDA Pro](https://docs.hex-rays.com/core/user-interface/concepts/subviews) by Hex-Rays
+  (proprietary) has a Bookmarks window with descriptions and folders; both are mature
+  ways to mark and revisit places in a program.
+- The OWASP Foundation's public
+  [CSV Injection](https://community.owasp.org/attacks/CSV_Injection) guidance
+  (CC BY-SA 4.0) describes the risk that the CSV formula guard addresses. The guard is
+  a small, partial application of that advice, and OWASP itself notes that no CSV
+  sanitization is safe for every spreadsheet application.
+
+What Work List adds is narrow: a status, a priority, an owner and labels for each item,
+reports and a sidebar for them, and CSV/JSON exchange with a three-way merge. It does
+not aim to replace any of the tools above.
+
+No code from these projects is used; this implementation follows the public Binary
+Ninja API documentation, and the public RFC 4180 (CSV) and RFC 3339 (timestamp)
+documentation for its file formats. Work List is not affiliated with or endorsed by
+Vector 35, Josh Watson, Jon Palmisciano, the National Security Agency, Hex-Rays or the
+OWASP Foundation.
 
 ## Development
 
@@ -382,12 +466,22 @@ python -m coverage run -m pytest tests/ && python -m coverage report
 The tests run against a stand-in for the Binary Ninja API in `tests/fake_binaryninja`
 that mirrors the signatures of the real one. They include seeded fuzzing of every
 parser (2000 iterations each), round-trip tests for JSON and CSV, CSV checks against
-Python's `csv` module and RFC 4180 examples, RFC 3339 timestamp examples, property
-tests of the merge and of the per-item storage, collaboration snapshots merged key by
-key, and end-to-end merges between copies at different image bases and after a rebase. The
-sidebar tests use real Qt widgets and run where PySide6 is installed. The core has
-100% line and branch coverage. The suite runs on Python 3.10 to 3.13.
+Python's `csv` module and each rule of the RFC 4180 grammar, RFC 3339 timestamp
+cases, property tests of the merge and of the per-item storage, collaboration
+snapshots merged key by key, and end-to-end merges between copies at different image
+bases and after a rebase. The sidebar tests use real Qt widgets and run where PySide6
+is installed. The coverage report fails below 90% line and branch coverage of the
+core. The suite runs on Python 3.10 to 3.13.
+
+| Environment variable | Effect |
+|---|---|
+| `BN_PYTHON_DIR` | The `python` folder of a Binary Ninja installation: `tests/test_api_conformance.py` compares the stand-in API with its sources (the usual install folders are tried without it; the test is skipped where none is found). |
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+Work List bundles no third-party code or data. The stand-in for the Binary Ninja API
+that the tests use (`tests/fake_binaryninja`) was written for this project; it follows
+the names, signatures and enum values of the public Binary Ninja Python API (MIT
+License, Copyright (c) Vector 35 Inc.) so that the tests see the same interface.
+
+MIT, see [LICENSE](LICENSE).

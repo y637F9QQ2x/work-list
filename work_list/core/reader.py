@@ -13,10 +13,17 @@ from typing import Any, Sequence
 
 from .errors import ParseError
 
-__all__ = ["MAX_INPUT_BYTES", "ByteReader", "decode_text", "decode_text_detailed"]
+__all__ = ["MAX_INDEX_LENGTH", "MAX_INPUT_BYTES", "ByteReader", "decode_text", "decode_text_detailed"]
 
 MAX_INPUT_BYTES = 64 * 1024 * 1024
 """Largest document (in bytes, or characters for ``str`` input) that is parsed."""
+
+MAX_INDEX_LENGTH = 1 << 20
+"""Largest stored index of exports or backups (in bytes, or characters for ``str``) that is parsed.
+
+A valid index is tiny: at most 8 export entries, or 32 backup entries whose origin is at
+most 200 characters long.
+"""
 
 # Longest first: the UTF-32-LE mark starts with the UTF-16-LE mark.
 _BYTE_ORDER_MARKS: tuple[tuple[bytes, str, str], ...] = (

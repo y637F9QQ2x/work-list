@@ -37,10 +37,12 @@ from .models import (
     normalize_timestamp,
     relocate_address,
 )
+from .reader import MAX_INDEX_LENGTH
 from .store import MAX_ITEMS, REVISION_PATTERN, parse_json
 
 __all__ = [
     "EXPORT_INDEX_FORMAT",
+    "MAX_INDEX_LENGTH",
     "MAX_SNAPSHOTS",
     "BaseChoice",
     "BaseSnapshot",
@@ -393,15 +395,20 @@ def _entry(raw: Any) -> ExportEntry:
 def decode_export_index(text: Any) -> list[ExportEntry]:
     """Entries of :func:`encode_export_index` output; invalid entries are dropped.
 
-    Raises :class:`ParseError` when the text is not such an index at all.
+    Raises :class:`ParseError` when the text is not such an index at all, or is
+    longer than :data:`~.reader.MAX_INDEX_LENGTH`.
     """
     if isinstance(text, (bytes, bytearray)):
+        if len(text) > MAX_INDEX_LENGTH:
+            raise ParseError(f"the export index is {len(text)} bytes long; the limit is {MAX_INDEX_LENGTH}")
         try:
             text = bytes(text).decode("utf-8")
         except UnicodeDecodeError:
             raise ParseError("the export index is not UTF-8") from None
     if not isinstance(text, str):
         raise ParseError(f"the export index must be text, not {type(text).__name__}")
+    if len(text) > MAX_INDEX_LENGTH:
+        raise ParseError(f"the export index is {len(text)} characters long; the limit is {MAX_INDEX_LENGTH}")
     raw = parse_json(text)
     if not isinstance(raw, dict) or raw.get("format") != EXPORT_INDEX_FORMAT:
         raise ParseError("not a Work List export index")

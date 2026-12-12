@@ -5,11 +5,14 @@ from __future__ import annotations
 import codecs
 import dataclasses
 import json
+import random
+import re
 import time
 
 import pytest
 
-from _support import Clock, Ids, make_item
+from _support import Clock, Ids, make_item, random_item
+from work_list.core import store as store_module
 from work_list.core.errors import (
     CapacityError,
     DuplicateIdError,
@@ -819,3 +822,136 @@ class TestMigration:
             decode_document('{"version": 1}')
         with pytest.raises(SchemaError):
             decode_document('{"version": "1", "items": []}')
+
+
+# ---------------------------------------------------- bounded C-level calls
+
+# The depth check as it was before it scanned in windows: two re.sub calls over the
+# whole text (the reference for the windowed scan).
+_OLD_JSON_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?\Z)', re.DOTALL)
+_OLD_NOT_BRACKET = re.compile(r"[^\[\]{}]+")
+
+
+def _old_check_depth(text: str, limit: int) -> None:
+    skeleton = _OLD_NOT_BRACKET.sub("", _OLD_JSON_STRING.sub("", text))
+    if len(skeleton) <= limit:
+        return
+    depth = 0
+    for char in skeleton:
+        if char == "[" or char == "{":
+            depth += 1
+            if depth > limit:
+                raise ParseError(f"JSON nesting is deeper than {limit} levels")
+        else:
+            depth -= 1
+
+
+def _outcome(check, text: str, limit: int) -> str | None:
+    try:
+        check(text, limit)
+    except ParseError as exc:
+        return str(exc)
+    return None
+
+
+class _Spy:
+    """Wraps a compiled pattern and records how many characters each call may examine."""
+
+    def __init__(self, pattern, spans):
+        self.pattern = pattern
+        self.spans = spans
+
+    def match(self, text, pos, endpos):
+        self.spans.append(endpos - pos)
+        return self.pattern.match(text, pos, endpos)
+
+    def finditer(self, text, pos, endpos):
+        self.spans.append(endpos - pos)
+        return self.pattern.finditer(text, pos, endpos)
+
+
+class TestWindowedDepthCheck:
+    def test_matches_the_whole_text_scan(self, monkeypatch):
+        rng = random.Random(42)
+        alphabet = '[]{}"\\ a\n'
+        for _ in range(2000):
+            text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 60)))
+            limit = rng.randint(0, 4)
+            window = rng.choice([2, 3, 4, 5, 6, 7, 1 << 20])
+            monkeypatch.setattr(store_module, "_DEPTH_WINDOW", window)
+            expected = _outcome(_old_check_depth, text, limit)
+            assert _outcome(store_module._check_depth, text, limit) == expected, (text, limit, window)
+
+    def test_no_call_examines_more_than_a_window(self, monkeypatch):
+        spans: list[int] = []
+        monkeypatch.setattr(store_module, "_STRING_BODY", _Spy(store_module._STRING_BODY, spans))
+        monkeypatch.setattr(store_module, "_BRACKET", _Spy(store_module._BRACKET, spans))
+        monkeypatch.setattr(store_module, "_DEPTH_WINDOW", 64)
+        document = {"items": [{"title": "x" * 150 + '"[{' + "\\", "labels": ["[", "{"]} for _ in range(40)]}
+        assert parse_json(json.dumps(document)) == document
+        with pytest.raises(ParseError, match="deeper than"):
+            parse_json("[" * 300)
+        with pytest.raises(ParseError, match="invalid JSON"):
+            parse_json('"' + "a\\" * 200)  # an unterminated string, escapes across window edges
+        assert spans and max(spans) <= 64
+
+    def test_the_window_must_hold_an_escape(self, monkeypatch):
+        monkeypatch.setattr(store_module, "_DEPTH_WINDOW", 1)
+        with pytest.raises(AssertionError):
+            store_module._check_depth("[]", 32)
+
+
+def _json_dumps(document, indent, ensure_ascii):
+    if indent is None:
+        return json.dumps(document, ensure_ascii=ensure_ascii, separators=(",", ":"), allow_nan=False)
+    return json.dumps(document, ensure_ascii=ensure_ascii, indent=indent, allow_nan=False)
+
+
+_ODD_ENTRIES = [7, "unreadable \ud800 value", [1.5, None, True], {"nested": ["\u4e2d\u6587", {}, []]}, {}, []]
+
+
+class TestItemByItemEncoding:
+    def test_byte_identical_to_one_json_dumps(self):
+        rng = random.Random(42)
+        for _ in range(2000):
+            items: list = [random_item(rng, f"i{n}").to_dict() for n in range(rng.randint(0, 4))]
+            if rng.random() < 0.3:
+                items += rng.sample(_ODD_ENTRIES, rng.randint(1, 3))
+            document: dict = {"format": FORMAT_NAME, "schema": CURRENT_SCHEMA}
+            if rng.random() < 0.5:
+                document["image_base"] = rng.randrange(1 << 64)
+            if rng.random() < 0.3:
+                document["revision"] = "0123456789abcdef" * 2
+            document["items"] = items
+            for indent in (None, 2, 0, 4):
+                for ensure_ascii in (True, False):
+                    expected = _json_dumps(document, indent, ensure_ascii)
+                    assert store_module._dump_document(document, indent=indent, ensure_ascii=ensure_ascii) == expected
+
+    @pytest.mark.parametrize(
+        ("document", "indent"),
+        [
+            ({"items": [{"a": 1}]}, 2),  # no header
+            ({"items": []}, None),
+            ({"format": "x", "items": "not a list"}, None),
+            ({"items": [1], "format": "x"}, None),  # items is not the last key
+            ({}, 2),
+            ({"format": "x", "items": [{"a": [1, 2]}]}, "\t"),  # an indent that is not a number
+            ({"format": "x", "items": [{"a": 1}]}, True),
+        ],
+    )
+    def test_other_documents_are_encoded_like_json_dumps(self, document, indent):
+        for ensure_ascii in (True, False):
+            expected = _json_dumps(document, indent, ensure_ascii)
+            assert store_module._dump_document(document, indent=indent, ensure_ascii=ensure_ascii) == expected
+
+    def test_not_a_number_is_still_rejected(self):
+        with pytest.raises(ValueError):
+            store_module._dump_document({"format": "x", "items": [{"a": float("nan")}]}, indent=None, ensure_ascii=True)
+
+    def test_documents_use_it(self, monkeypatch):
+        calls = []
+        real = store_module._dump_document
+        monkeypatch.setattr(store_module, "_dump_document", lambda *args, **kwargs: calls.append(kwargs) or real(*args, **kwargs))
+        encode_document([make_item("a")], indent=2, ensure_ascii=False)
+        assert calls == [{"indent": 2, "ensure_ascii": False}]

@@ -34,7 +34,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from .errors import CapacityError, NewerSchemaError, ParseError, SchemaError, ValidationError
 from .models import WorkItem, describe, relocate_address, validate_address, validate_id
 from .reader import MAX_INPUT_BYTES, decode_text
-from .store import CURRENT_SCHEMA, FORMAT_NAME, MAX_ITEMS, parse_json
+from .store import CURRENT_SCHEMA, FORMAT_NAME, MAX_ITEMS, _dump_document, parse_json
 
 __all__ = [
     "INDEX_FORMAT",
@@ -361,8 +361,11 @@ def backup_document(
 
     The unreadable values are kept as entries of the item list (decoded JSON where
     possible), so reading the backup reports them as entries that cannot be read
-    while the backup still holds their data.  Raises :class:`CapacityError` for
-    documents larger than the input limit.
+    while the backup still holds their data.  Text is written as it is (not as
+    ``\\u`` escapes, which make CJK text about six times longer); only a document
+    that cannot be UTF-8 encoded (an unpaired surrogate taken from an unreadable
+    value) is escaped.  Raises :class:`CapacityError` for documents longer than the
+    input limit, which :func:`~.store.decode_document` applies to text by characters.
     """
     entries: list[Any] = [item.to_dict() for item in items]
     for item_id in sorted(unreadable):
@@ -375,7 +378,11 @@ def backup_document(
     if base is not None:
         document["image_base"] = base
     document["items"] = entries
-    text = _dumps(document)
+    text = _dump_document(document, indent=None, ensure_ascii=False)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        text = _dump_document(document, indent=None, ensure_ascii=True)
     if len(text) > MAX_INPUT_BYTES:
-        raise CapacityError(f"the backup would be {len(text)} bytes; the limit is {MAX_INPUT_BYTES}")
+        raise CapacityError(f"the backup would be {len(text)} characters long; the limit is {MAX_INPUT_BYTES}")
     return text

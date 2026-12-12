@@ -21,11 +21,13 @@ from typing import Any, Iterable
 
 from .errors import ParseError, ValidationError
 from .models import _SINGLE_LINE_FORBIDDEN, describe, normalize_timestamp
+from .reader import MAX_INDEX_LENGTH
 from .store import parse_json
 
 __all__ = [
     "BACKUP_INDEX_FORMAT",
     "MAX_BACKUP_ENTRIES",
+    "MAX_INDEX_LENGTH",
     "MAX_ORIGIN_LENGTH",
     "BackupInfo",
     "clean_origin",
@@ -110,15 +112,20 @@ def _entry(raw: Any) -> BackupInfo:
 def decode_backup_index(text: Any) -> list[BackupInfo]:
     """Entries of :func:`encode_backup_index` output; invalid entries are dropped.
 
-    Raises :class:`ParseError` when the value is not a backup index at all.
+    Raises :class:`ParseError` when the value is not a backup index at all, or is
+    longer than :data:`~.reader.MAX_INDEX_LENGTH`.
     """
     if isinstance(text, (bytes, bytearray)):
+        if len(text) > MAX_INDEX_LENGTH:
+            raise ParseError(f"the backup index is {len(text)} bytes long; the limit is {MAX_INDEX_LENGTH}")
         try:
             text = bytes(text).decode("utf-8")
         except UnicodeDecodeError:
             raise ParseError("the backup index is not UTF-8") from None
     if not isinstance(text, str):
         raise ParseError(f"the backup index must be text, not {type(text).__name__}")
+    if len(text) > MAX_INDEX_LENGTH:
+        raise ParseError(f"the backup index is {len(text)} characters long; the limit is {MAX_INDEX_LENGTH}")
     raw = parse_json(text)
     if not isinstance(raw, dict) or raw.get("format") != BACKUP_INDEX_FORMAT:
         raise ParseError("not a Work List backup index")

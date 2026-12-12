@@ -22,9 +22,11 @@ YES = bn.MessageBoxButtonResult.YesButton
 def plugin():
     work_list_plugin._register_settings()
     work_list_plugin._TAGS_CHECKED.clear()
+    work_list_plugin._TAGS_PENDING.clear()
     work_list_plugin._HINTED.clear()
     yield work_list_plugin
     work_list_plugin._TAGS_CHECKED.clear()
+    work_list_plugin._TAGS_PENDING.clear()
     work_list_plugin._HINTED.clear()
 
 
@@ -268,7 +270,10 @@ class TestTagsAndUndo:
         assert plugin._first_tag_check(view) is False
 
     def test_tag_check_state(self, plugin, view):
-        assert plugin._first_tag_check(view) is True and plugin._first_tag_check(view) is False
+        # Asking does not mark the check done; only a full synchronisation does.
+        assert plugin._first_tag_check(view) is True and plugin._first_tag_check(view) is True
+        plugin._mark_tags_checked(view)
+        assert plugin._first_tag_check(view) is False
         plugin._forget_tag_check(view)
         assert plugin._first_tag_check(view) is True
         plugin._forget_tag_check(view)

@@ -7,7 +7,7 @@ import random
 
 import pytest
 
-from _support import make_item, mutate, random_items
+from _support import json_mutations, make_item, mutate, random_items
 from work_list.core import backups as backups_module
 from work_list.core import layout as layout_module
 from work_list.core.backups import (
@@ -332,6 +332,24 @@ class TestBackupDocument:
         with pytest.raises(CapacityError, match="the backup would be"):
             backup_document([make_item("a", "x" * 100)], {})
 
+    def test_text_is_not_escaped(self, monkeypatch):
+        # As \\u escapes these notes are six times longer: a list within the plugin's limits
+        # could not be backed up.  The limit applies to characters, as when the backup is read.
+        notes = "\u4e2d\u6587" * 300
+        items = [make_item(f"i{n}", notes=notes) for n in range(3)]
+        monkeypatch.setattr(layout_module, "MAX_INPUT_BYTES", 3000)
+        text = backup_document(items, {}, 0x400000)
+        assert len(text) <= 3000 and len(json.dumps(json.loads(text))) > 3000  # the escaped form is too long
+        assert "\u4e2d\u6587" in text
+        assert decode_document(text).items == items
+
+    def test_unpaired_surrogates_are_escaped(self):
+        text = backup_document([make_item("a", "T\xe9st")], {"u": '{"format": "x", "text": "\\ud800"}'})
+        text.encode("utf-8")  # storable as UTF-8 text
+        assert text.isascii() and "\\ud800" in text and "\\u00e9" in text
+        result = decode_document(text, strict=False)
+        assert [item.title for item in result.items] == ["T\xe9st"] and result.skipped == 1
+
 
 class TestBackupIndex:
     def test_digests(self):
@@ -374,6 +392,21 @@ class TestBackupIndex:
         with pytest.raises(ParseError):
             decode_backup_index(raw)
 
+    def test_oversized_indexes_are_refused_before_parsing(self, monkeypatch):
+        from work_list.core.backups import MAX_INDEX_LENGTH
+
+        assert MAX_INDEX_LENGTH == 1 << 20
+        with pytest.raises(ParseError, match=f"the backup index is {MAX_INDEX_LENGTH + 1} characters long; the limit"):
+            decode_backup_index(" " * (MAX_INDEX_LENGTH + 1))
+        with pytest.raises(ParseError, match=f"the backup index is {MAX_INDEX_LENGTH + 1} bytes long; the limit"):
+            decode_backup_index(b" " * (MAX_INDEX_LENGTH + 1))
+        monkeypatch.setattr(backups_module, "parse_json", lambda text: pytest.fail("parsed"))
+        with pytest.raises(ParseError, match="limit"):
+            decode_backup_index(bytearray(MAX_INDEX_LENGTH + 1))
+        text = encode_backup_index([BackupInfo("0" * 32, origin="x" * 200)] * 1)
+        monkeypatch.undo()
+        assert decode_backup_index(text.ljust(MAX_INDEX_LENGTH)) == [BackupInfo("0" * 32, origin="x" * 200)]
+
     def test_encode_validates(self):
         with pytest.raises(TypeError):
             encode_backup_index(["x"])  # type: ignore[list-item]
@@ -397,23 +430,9 @@ class TestBackupIndex:
 
 # ---------------------------------------------------------------------- fuzz
 
-_TOKENS = ['{', '}', '[', ']', ',', ':', '"', '\\', 'null', '2', '3', '-1', '"format"', '"schema"', '"item"',
-           '"ids"', '"work-list-item"', '"work-list-index"', '"image_base"', '"id"', '"title"', '"\\ud800"']
-
 
 def _mutations(rng, text):
-    for _ in range(ITERATIONS):
-        chars = list(text)
-        for _ in range(rng.randint(1, 4)):
-            position = rng.randrange(len(chars) + 1)
-            roll = rng.random()
-            if roll < 0.4:
-                chars[position:position] = rng.choice(_TOKENS)
-            elif roll < 0.7 and chars:
-                del chars[position : position + rng.randint(1, 6)]
-            else:
-                chars[position:position] = chr(rng.randrange(0x30000))
-        yield "".join(chars)
+    return json_mutations(rng, text, ITERATIONS)
 
 
 def test_fuzz_item_values_and_indexes():

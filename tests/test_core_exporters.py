@@ -5,11 +5,14 @@ from __future__ import annotations
 import csv
 import io
 import json
+import random
 import re
+import tracemalloc
 
 import pytest
 
 from _support import Ids, make_item
+from work_list.core import exporters as exporters_module
 from work_list.core.errors import CapacityError, DuplicateIdError, ParseError
 from work_list.core.exporters import (
     CSV_COLUMNS,
@@ -86,13 +89,15 @@ class TestCsvRecords:
     @pytest.mark.parametrize(
         ("text", "expected"),
         [
-            # RFC 4180 section 2 examples.
-            ("aaa,bbb,ccc\r\nzzz,yyy,xxx\r\n", [["aaa", "bbb", "ccc"], ["zzz", "yyy", "xxx"]]),
-            ("aaa,bbb,ccc\r\nzzz,yyy,xxx", [["aaa", "bbb", "ccc"], ["zzz", "yyy", "xxx"]]),
-            ('"aaa","bbb","ccc"\r\nzzz,yyy,xxx\r\n', [["aaa", "bbb", "ccc"], ["zzz", "yyy", "xxx"]]),
-            ('"aaa","b\r\nbb","ccc"\r\nzzz,yyy,xxx\r\n', [["aaa", "b\r\nbb", "ccc"], ["zzz", "yyy", "xxx"]]),
-            ('"aaa","b""bb","ccc"\r\n', [["aaa", 'b"bb', "ccc"]]),
-            ("field_name,field_name,field_name\r\naaa,bbb,ccc\r\n", [["field_name"] * 3, ["aaa", "bbb", "ccc"]]),
+            # One case per rule of the RFC 4180 grammar (our own examples): CRLF record ends,
+            # an optional final CRLF, quoted fields, a line break and a doubled quote inside
+            # a quoted field, and a header row.
+            ("north,east,south\r\nup,down,left\r\n", [["north", "east", "south"], ["up", "down", "left"]]),
+            ("north,east,south\r\nup,down,left", [["north", "east", "south"], ["up", "down", "left"]]),
+            ('"north","east","south"\r\nup,down,left\r\n', [["north", "east", "south"], ["up", "down", "left"]]),
+            ('"north","ea\r\nst","south"\r\nup,down,left\r\n', [["north", "ea\r\nst", "south"], ["up", "down", "left"]]),
+            ('"north","ea""st","south"\r\n', [["north", 'ea"st', "south"]]),
+            ("title,owner,status\r\nnorth,east,south\r\n", [["title", "owner", "status"], ["north", "east", "south"]]),
             # Other line endings, empty fields and blank lines.
             ("a,b\nc,d\n", [["a", "b"], ["c", "d"]]),
             ("a,b\rc,d", [["a", "b"], ["c", "d"]]),
@@ -418,3 +423,203 @@ class TestMergeReportLimits:
         assert "Only the first" not in merge_preview_markdown(result, local)
         with pytest.raises(ValueError):
             merge_preview_markdown(result, local, max_rows=True)  # type: ignore[arg-type]
+
+
+class TestReportsShownInTheUi:
+    """Reports shown in Binary Ninja cut long notes and stop adding details at a budget."""
+
+    NOTES = "n" * 16384
+    BUDGET = 2 << 20
+
+    def test_long_notes_are_cut(self):
+        items = [make_item(f"i{n:04d}", f"Item {n}", notes=self.NOTES) for n in range(2000)]
+        text = to_markdown(items, max_rows=2000, max_note_chars=2000, max_detail_chars=self.BUDGET)
+        assert len(text) < self.BUDGET + 2000 * 120 + 10_000  # the budget, the table and one more section
+        assert "\n" + "n" * 2000 + "\n" in text and "n" * 2001 not in text
+        assert "... (14384 more characters; export the list to read them)" in text
+        cut = re.search(r"The notes of (\d+) more items are not shown here; export the list to read them\.", text)
+        assert cut is not None and 0 < int(cut.group(1)) < 2000
+        full = to_markdown(items)  # an export keeps everything
+        assert full.count("\n" + self.NOTES + "\n") == 2000 and "more characters" not in full
+
+    def test_long_conflict_details_are_cut(self):
+        from work_list.core.merge import Conflict, ConflictKind
+
+        conflicts = [
+            Conflict(
+                f"c{n:04d}",
+                ConflictKind.MODIFY_MODIFY,
+                make_item(f"c{n:04d}"),
+                make_item(f"c{n:04d}", notes=self.NOTES),
+                make_item(f"c{n:04d}", notes=self.NOTES[:-1]),
+                ("notes",),
+            )
+            for n in range(2000)
+        ]
+        text = conflicts_to_markdown(conflicts, max_rows=2000, max_note_chars=2000, max_detail_chars=self.BUDGET)
+        assert len(text) < self.BUDGET + 2000 * 200 + 20_000  # the budget, the table and one more section
+        assert "... (14384 more characters; export the list to read them)" in text
+        assert "... (14383 more characters; export the list to read them)" in text
+        cut = re.search(r"The details of (\d+) more conflicts are not shown here; the table above lists them\.", text)
+        assert cut is not None and 0 < int(cut.group(1)) < 2000
+        few = conflicts_to_markdown(conflicts[:2])  # without limits: every value in full
+        assert few.count("\n" + self.NOTES + "\n") == 2 and "more characters" not in few
+
+    def test_limits_are_validated_and_singular(self):
+        item = make_item("a", notes="abcdef")
+        assert "... (1 more character; export the list to read them)" in to_markdown([item], max_note_chars=5)
+        assert to_markdown([item], max_note_chars=6) == to_markdown([item])
+        two = [make_item("a", notes="x" * 10), make_item("b", notes="y")]
+        assert "The notes of 1 more item is not shown here" in to_markdown(two, max_detail_chars=1)
+        conflicts = three_way_merge(two, [make_item("a", "A mine"), make_item("b", "B mine")], [make_item("a", "A theirs"), make_item("b", "B theirs")]).conflicts
+        assert "The details of 1 more conflict is not shown here" in conflicts_to_markdown(conflicts, max_detail_chars=1)
+        with pytest.raises(ValueError, match="max_note_chars"):
+            to_markdown([item], max_note_chars=0)
+        with pytest.raises(ValueError, match="max_detail_chars"):
+            conflicts_to_markdown([], max_detail_chars=True)  # type: ignore[arg-type]
+
+
+# ------------------------------------------------- bounded scans of CSV input
+
+
+def _old_detect_delimiter(text: str) -> str:
+    """The delimiter detection before it scanned in windows (the reference)."""
+    for line in text.splitlines():
+        if line.strip():
+            break
+    else:
+        return ","
+    if "," in line:
+        return ","
+    return next((candidate for candidate in ";\t" if candidate in line), ",")
+
+
+_OLD_CSV_QUOTED = re.compile(r'"([^"]*(?:""[^"]*)*)"')
+
+
+def _old_parse_csv_records(text, *, max_records, max_fields, max_field_length, delimiter):
+    """parse_csv_records before its matches were bounded (the reference)."""
+    plain = re.compile("[^" + re.escape(delimiter) + '"\r\n]*')
+    ends = delimiter + "\r\n"
+    records, record, end, pos = [], [], len(text), 0
+    if end == 0:
+        return records
+    while True:
+        if pos < end and text[pos] == '"':
+            match = _OLD_CSV_QUOTED.match(text, pos)
+            if match is None:
+                raise ParseError("unterminated")
+            value = match.group(1).replace('""', '"')
+            pos = match.end()
+            if pos < end and text[pos] not in ends:
+                raise ParseError("text after a closing quote")
+        else:
+            match = plain.match(text, pos)
+            value = match.group()
+            pos = match.end()
+            if pos < end and text[pos] == '"':
+                raise ParseError("quote inside a field")
+        if len(value) > max_field_length:
+            raise ParseError("too long")
+        record.append(value)
+        if len(record) > max_fields:
+            raise ParseError("too many fields")
+        if pos >= end:
+            records.append(record)
+            break
+        char = text[pos]
+        pos += 1
+        if char == delimiter:
+            continue
+        if char == "\r" and pos < end and text[pos] == "\n":
+            pos += 1
+        records.append(record)
+        record = []
+        if len(records) > max_records:
+            raise ParseError("too many records")
+        if pos >= end:
+            break
+    if len(records) > max_records:
+        raise ParseError("too many records")
+    return records
+
+
+def _records_or_error(parse, text, **limits):
+    try:
+        return parse(text, **limits)
+    except ParseError:
+        return "ParseError"
+
+
+class TestBoundedCsvScans:
+    def test_delimiter_detection_matches_the_line_split(self, monkeypatch):
+        rng = random.Random(42)
+        alphabet = [" ", "\t", "\n", "\r", "\v", "\x85", "\u2028", ",", ";", "a"]
+        for _ in range(2000):
+            text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 30)))
+            window = rng.choice([1, 2, 3, 4, 5, 6, 7, 1 << 20])
+            monkeypatch.setattr(exporters_module, "_SCAN_WINDOW", window)
+            assert exporters_module._detect_delimiter(text) == _old_detect_delimiter(text), (text, window)
+
+    def test_blank_lines_are_not_split_into_a_list(self):
+        text = "  \n" * ((8 << 20) // 3)
+        header_last = text + "a;b\tc\n"
+        tracemalloc.start()
+        try:
+            assert exporters_module._detect_delimiter(text) == ","
+            assert exporters_module._detect_delimiter(header_last) == ";"
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert peak < 2 << 20, f"{peak} bytes traced"
+
+    def test_records_match_the_unbounded_parser(self):
+        rng = random.Random(42)
+        alphabet = 'ab,"\r\n \'=x;\t'
+        for _ in range(2000):
+            text = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 40)))
+            limits = {
+                "max_records": rng.randint(1, 8),
+                "max_fields": rng.randint(1, 8),
+                "max_field_length": rng.randint(0, 6),
+                "delimiter": rng.choice(",;\t"),
+            }
+            expected = _records_or_error(_old_parse_csv_records, text, **limits)
+            assert _records_or_error(parse_csv_records, text, **limits) == expected, (text, limits)
+
+    def test_no_match_spans_more_than_a_legal_field(self, monkeypatch):
+        spans = []
+
+        class Spy:
+            def __init__(self, pattern):
+                self.pattern = pattern
+
+            def match(self, text, pos, endpos):
+                spans.append(endpos - pos)
+                return self.pattern.match(text, pos, endpos)
+
+        monkeypatch.setattr(exporters_module, "_CSV_QUOTED", Spy(exporters_module._CSV_QUOTED))
+        monkeypatch.setattr(
+            exporters_module, "_CSV_PLAIN", {key: Spy(value) for key, value in exporters_module._CSV_PLAIN.items()}
+        )
+        rng = random.Random(42)
+        for _ in range(200):
+            text = "".join(rng.choice('ab,"\r\n x') for _ in range(rng.randint(0, 200)))
+            try:
+                parse_csv_records(text, max_field_length=5)
+            except ParseError:
+                pass
+        assert spans and max(spans) <= 2 * 5 + 2
+
+    def test_a_huge_quoted_field_is_rejected_by_its_length(self):
+        with pytest.raises(ParseError, match="a field on line 1 is longer than 16 characters"):
+            parse_csv_records('"' + "x" * (2 << 20) + '"', max_field_length=16)
+        with pytest.raises(ParseError, match="a field on line 1 is longer than 16 characters"):
+            parse_csv_records("x" * (2 << 20), max_field_length=16)
+        with pytest.raises(ParseError, match="longer than 2 characters"):
+            parse_csv_records('"abcd""e"', max_field_length=2)  # a doubled quote straddles the bound
+        with pytest.raises(ParseError, match="longer than 4 characters"):
+            parse_csv_records('"ab""""x"', max_field_length=4)
+        assert parse_csv_records('"ab""cd",e', max_field_length=5) == [['ab"cd', "e"]]
+        with pytest.raises(ParseError, match="unterminated quoted field starting on line 1"):
+            parse_csv_records('"abc', max_field_length=16)

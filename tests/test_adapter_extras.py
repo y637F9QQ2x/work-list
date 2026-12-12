@@ -43,7 +43,7 @@ class TestTagPlacement:
 
     def test_old_data_tags_inside_functions_are_converted(self, view):
         adapter.ensure_tag_type(view)
-        view.add_tag(0x400110, adapter.TAG_TYPE_NAME, "To do, Medium: Item [a]")  # written by Work List 1.0
+        view.add_tag(0x400110, adapter.TAG_TYPE_NAME, "To do, Medium: Item [a]")  # legacy data tag inside a function (single-document layout)
         summary = adapter.sync_tags(view, [make_item("a", addr=0x400110)])
         assert (summary.added, summary.removed, summary.unchanged) == (1, 1, 0)
         assert _placed(view) == [("address", 0x400100, 0x400110, "To do, Medium: Item [a]")]

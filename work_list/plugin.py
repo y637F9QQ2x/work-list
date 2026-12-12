@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 import binaryninja as bn
 
 from . import bn_adapter as adapter
-from .core.errors import ParseError, ValidationError, WorkListError
+from .core.errors import CapacityError, ParseError, ValidationError, WorkListError
 from .core.exporters import (
     conflicts_to_markdown,
     describe_conflict,
@@ -110,12 +110,20 @@ REPORT_ORDER = Sort(("status", "-priority", "addr"))
 REPORT_ROW_LIMIT = 2000
 """Rows shown in a report table; the summary still counts every item."""
 
+REPORT_NOTE_LIMIT = 2000
+"""Characters of an item's notes shown in a report (exports keep the whole notes)."""
+
+REPORT_DETAIL_BUDGET = 2 << 20
+"""Characters of notes and conflict details a report shows before it stops adding them."""
+
 _OPEN = Filter(status=[Status.TODO, Status.IN_PROGRESS])
 _LARGE_CHOICE_THRESHOLD = 20
 _CACHE_LIMIT = 64
 
 _REGISTERED = False
 _TAGS_CHECKED: set[int] = set()
+_TAGS_PENDING: set[int] = set()
+"""Sessions whose full tag check a save asked for; it starts once the session lock is free."""
 _TAGS_CHECKED_GUARD = threading.Lock()
 _HINTED: set[int] = set()
 
@@ -226,6 +234,7 @@ def _qt_choice(prompt: str, title: str, labels: list[str]) -> Any:
     if not _ui_enabled() or not _on_ui_thread():
         return _NOT_SHOWN
     try:
+        import binaryninjaui  # noqa: F401  (first, so that PySide6 is Binary Ninja's own binding)
         from PySide6.QtWidgets import QInputDialog
     except Exception:
         return _NOT_SHOWN
@@ -287,11 +296,17 @@ def _confirm(title: str, text: str) -> bool:
     return result == bn.MessageBoxButtonResult.YesButton
 
 
-@contextlib.contextmanager
-def _exclusive(bv: Any) -> Iterator[None]:
+def _acquire(bv: Any) -> threading.Lock:
+    """The session lock, acquired without waiting (raises _Busy while another operation holds it)."""
     lock = adapter.session_lock(bv)
     if not lock.acquire(blocking=False):
         raise _Busy()
+    return lock
+
+
+@contextlib.contextmanager
+def _exclusive(bv: Any) -> Iterator[None]:
+    lock = _acquire(bv)
     try:
         yield
     finally:
@@ -299,7 +314,11 @@ def _exclusive(bv: Any) -> Iterator[None]:
 
 
 def _command(title: str) -> Callable[[Callable[..., None]], Callable[..., None]]:
-    """Wrap a command: cancelled prompts are silent, errors are logged and shown."""
+    """Wrap a command: cancelled prompts are silent, errors are logged and shown.
+
+    After the command (when it no longer holds the session lock), a full tag check
+    one of its saves asked for is started in the background.
+    """
 
     def decorate(func: Callable[..., None]) -> Callable[..., None]:
         @functools.wraps(func)
@@ -320,6 +339,8 @@ def _command(title: str) -> Callable[[Callable[..., None]], Callable[..., None]]
             except Exception as exc:
                 adapter.get_logger(bv).log_error(f"{title} failed:\n{traceback.format_exc()}")
                 _message(bv, title, f"{title} failed unexpectedly: {exc}", error=True)
+            finally:
+                _start_pending_tag_check(bv)
 
         return wrapper
 
@@ -377,43 +398,71 @@ def _mark_tags_checked(bv: Any) -> None:
         if len(_TAGS_CHECKED) >= _CACHE_LIMIT and session not in _TAGS_CHECKED:
             _TAGS_CHECKED.clear()
         _TAGS_CHECKED.add(session)
+        _TAGS_PENDING.discard(session)
 
 
 def _forget_tag_check(bv: Any) -> None:
     """The tags are no longer kept up to date: the next automatic update checks them all."""
+    session = adapter._session_id(bv)
     with _TAGS_CHECKED_GUARD:
-        _TAGS_CHECKED.discard(adapter._session_id(bv))
+        _TAGS_CHECKED.discard(session)
+        _TAGS_PENDING.discard(session)
 
 
 def _first_tag_check(bv: Any) -> bool:
-    """True when the automatic tag update must check every address (and marks it done).
+    """True when the automatic tag update must check every address.
 
     That is the first update in a session and the first after a change made while
-    the setting was off.
+    the setting was off.  Only a full synchronisation that succeeded marks it done
+    (:func:`_mark_tags_checked`).
     """
     session = adapter._session_id(bv)
     with _TAGS_CHECKED_GUARD:
-        if session in _TAGS_CHECKED:
-            return False
-    _mark_tags_checked(bv)
-    return True
+        return session not in _TAGS_CHECKED
 
 
 def _save(bv: Any, store: WorkListStore, addresses: Iterable[int | None]) -> None:
     """Store the list and, if enabled, update the tags at the affected addresses.
 
     The tag changes are not part of the undo history (like the list changes), so
-    Undo cannot make them disagree with the list.
+    Undo cannot make them disagree with the list.  When every tag still has to be
+    checked (see :func:`_first_tag_check`), that full check is not run here: it is
+    started as a background task once the command releases the session lock
+    (:func:`_start_pending_tag_check`).
     """
     adapter.save_store(bv, store)
     if not _setting_bool(SETTING_TAG_OPEN_ITEMS, True):
         _forget_tag_check(bv)  # this change is not reflected in the tags
         return
     targets = {addr for addr in addresses if addr is not None}
-    if _first_tag_check(bv):
-        adapter.sync_tags(bv, store.items())  # repairs tags left over from earlier sessions or the setting off
-    elif targets:
+    if targets:
         adapter.sync_tags(bv, store.items(), targets)
+    if _first_tag_check(bv):
+        # Repairs tags left over from earlier sessions or from changes made while the setting was off.
+        with _TAGS_CHECKED_GUARD:
+            if len(_TAGS_PENDING) >= _CACHE_LIMIT:
+                _TAGS_PENDING.clear()
+            _TAGS_PENDING.add(adapter._session_id(bv))
+
+
+def _start_pending_tag_check(bv: Any) -> None:
+    """Start the full tag check a save asked for (call after releasing the session lock).
+
+    When another operation holds the lock, the check stays pending for the next
+    save; it never blocks and never raises.
+    """
+    session = adapter._session_id(bv)
+    with _TAGS_CHECKED_GUARD:
+        if session not in _TAGS_PENDING:
+            return
+        _TAGS_PENDING.discard(session)
+    try:
+        _start(lambda lock: _SyncTagsTask(bv, lock, automatic=True), bv)
+    except _Busy:
+        with _TAGS_CHECKED_GUARD:
+            _TAGS_PENDING.add(session)
+    except Exception:
+        adapter.get_logger(bv).log_error(f"could not start the tag check:\n{traceback.format_exc()}")
 
 
 def _function_lookup(bv: Any, items: Sequence[WorkItem]) -> tuple[dict[int, str], dict[str, int]]:
@@ -809,7 +858,14 @@ def delete_item_by_id(bv: Any, item_id: str) -> None:
 
 @_command("Remove Done Items")
 def remove_done_items(bv: Any) -> None:
-    with _exclusive(bv):
+    """Ask on the UI thread; the backup, the deletion and the save run in a background task.
+
+    The session lock is held from the question until the task finishes, so the list
+    the user confirmed is the list that is changed.
+    """
+    lock = _acquire(bv)
+    handed_over = False
+    try:
         store = _load(bv)
         closed = [item for item in store.items() if not item.is_open]
         if not closed:
@@ -821,31 +877,16 @@ def remove_done_items(bv: Any) -> None:
             f"Remove {noun}?\nA copy of the current list is kept as a backup (Restore Backup... brings it back).",
         ):
             raise _Cancelled()
-        adapter.backup_current(bv, "before Remove Done Items")
-        for item in closed:
-            store.delete(item.id)
-        _save(bv, store, [item.addr for item in closed])
-    _message(bv, "Remove Done Items", f"Removed {_plural(len(closed), 'work item')}.")
+        handed_over = True
+        _hand_over(lock, lambda held: _RemoveDoneTask(bv, held, store, closed))
+    finally:
+        if not handed_over:
+            lock.release()
 
 
 @_command("Refresh Function Links")
 def refresh_function_links(bv: Any) -> None:
-    with _exclusive(bv):
-        store = _load(bv)
-        changed = []
-        for item in store.items():
-            if item.addr is None:
-                continue
-            start = adapter.function_start(bv, item.addr)
-            if start != item.func_addr:
-                store.update(item.id, func_addr=start)
-                changed.append(item)
-        if changed:
-            _save(bv, store, [item.addr for item in changed])
-    if changed:
-        _message(bv, "Refresh Function Links", f"Updated the function of {_plural(len(changed), 'work item')}.")
-    else:
-        _message(bv, "Refresh Function Links", "Every work item already has the right function.")
+    _start(lambda lock: _RefreshLinksTask(bv, lock), bv)
 
 
 # --------------------------------------------------------------- navigation
@@ -922,6 +963,8 @@ def _report(
         address_names=places,
         resolved_functions=resolved,
         warnings=warnings,
+        max_note_chars=REPORT_NOTE_LIMIT,
+        max_detail_chars=REPORT_DETAIL_BUDGET,
     )
     text = to_text(
         items,
@@ -1085,6 +1128,7 @@ class _LockedTask(bn.BackgroundTaskThread):
     def __init__(self, bv: Any, lock: threading.Lock, text: str, can_cancel: bool) -> None:
         super().__init__(initial_progress_text=text, can_cancel=can_cancel)
         self.bv = bv
+        self.initial_text = text
         self.error: str | None = None
         self._lock = lock
         self._released = False
@@ -1111,18 +1155,31 @@ class _LockedTask(bn.BackgroundTaskThread):
             self.notify(f"{self.TITLE} failed unexpectedly: {exc}", error=True)
         finally:
             self.release_lock()
+            _start_pending_tag_check(self.bv)
 
     def work(self) -> None:  # pragma: no cover - overridden
         raise NotImplementedError
 
-    def notify(self, text: str, *, error: bool = False) -> None:
-        _on_main_thread(lambda: _message(self.bv, self.TITLE, text, error=error))
+    def notify(self, text: str, *, error: bool = False, warning: bool = False) -> None:
+        _on_main_thread(lambda: _message(self.bv, self.TITLE, text, error=error, warning=warning))
+
+    def show(self, text: str) -> None:
+        """Show what the task is doing."""
+        self.progress = f"{self.initial_text} ({text})"
+
+    def phase(self, text: str) -> None:
+        """Show what the task is doing, then stop if the user cancelled it."""
+        self.show(text)
+        self.check_cancelled()
+
+    def check_cancelled(self) -> None:
+        """Stop (nothing more is changed) when the user cancelled the task."""
+        if self.can_cancel and self.cancelled:
+            raise adapter.SyncCancelled(f"{self.TITLE} cancelled")
 
 
-def _start(task_factory: Callable[[threading.Lock], _LockedTask], bv: Any) -> None:
-    lock = adapter.session_lock(bv)
-    if not lock.acquire(blocking=False):
-        raise _Busy()
+def _hand_over(lock: threading.Lock, task_factory: Callable[[threading.Lock], _LockedTask]) -> None:
+    """Start a task that takes over the held session ``lock`` (released here if it cannot start)."""
     task: _LockedTask | None = None
     try:
         task = task_factory(lock)
@@ -1135,11 +1192,24 @@ def _start(task_factory: Callable[[threading.Lock], _LockedTask], bv: Any) -> No
         raise
 
 
+def _start(task_factory: Callable[[threading.Lock], _LockedTask], bv: Any) -> None:
+    """Start a task that owns the session lock until it finishes (raises _Busy if it is held)."""
+    _hand_over(_acquire(bv), task_factory)
+
+
 class _SyncTagsTask(_LockedTask):
+    """Make every tag match the list: the Sync Tags command, or the automatic full check.
+
+    The automatic check (started after the first save of a session) reports only
+    errors; the command also shows what it changed.
+    """
+
     TITLE = "Sync Tags"
 
-    def __init__(self, bv: Any, lock: threading.Lock) -> None:
-        super().__init__(bv, lock, "Work List: updating tags", True)
+    def __init__(self, bv: Any, lock: threading.Lock, automatic: bool = False) -> None:
+        text = "Work List: checking every tag" if automatic else "Work List: updating tags"
+        super().__init__(bv, lock, text, True)
+        self.automatic = automatic
 
     def work(self) -> None:
         store = _load(self.bv)
@@ -1157,10 +1227,13 @@ class _SyncTagsTask(_LockedTask):
                 f" {_plural(summary.skipped, 'address', 'addresses')} skipped because "
                 "they are not valid in this view."
             )
-        self.notify(text)
+        if self.automatic:
+            adapter.get_logger(self.bv).log_info(f"checked every Work List tag: {text}")
+        else:
+            self.notify(text)
 
     def _progress(self, done: int, total: int) -> None:
-        self.progress = f"Work List: updating tags ({done * 100 // max(total, 1)}%)"
+        self.progress = f"{self.initial_text} ({done * 100 // max(total, 1)}%)"
 
 
 @_command("Sync Tags")
@@ -1186,35 +1259,148 @@ _FORMATS: tuple[_ExportFormat, ...] = (
 
 
 class _ExportTask(_LockedTask):
+    """Write the list to a file (cancellable until the file is written)."""
+
     def __init__(self, bv: Any, lock: threading.Lock, fmt: _ExportFormat, path: str) -> None:
-        super().__init__(bv, lock, f"Work List: exporting {fmt.label}", False)
+        super().__init__(bv, lock, f"Work List: exporting {fmt.label}", True)
         self.TITLE = f"Export {fmt.label}"
         self.fmt = fmt
         self.path = path
 
     def work(self) -> None:
+        self.show("loading")
         items = _load(self.bv).items()
+        self.check_cancelled()
         if self.fmt.name == "csv":
+            self.show("encoding")
             text = to_csv(items, formula_guard=_setting_bool(SETTING_CSV_FORMULA_GUARD, True))
         elif self.fmt.name == "json":
+            self.show("encoding")
             revision, base_revision = adapter.export_revisions(self.bv, items)
             text = to_json(
                 items, image_base=adapter.view_base(self.bv), revision=revision, base_revision=base_revision
             )
         else:
             ordered = REPORT_ORDER.apply(items)
+            self.show("looking up functions")
             names, resolved = _function_lookup(self.bv, ordered)
+            places = adapter.address_names(self.bv, ordered, names, resolved)
+            self.check_cancelled()
+            self.show("encoding")
             text = to_markdown(
                 ordered,
                 title=f"{TITLE}: {adapter.module_name(self.bv)}",
                 function_names=names,
                 resolved_functions=resolved,
-                address_names=adapter.address_names(self.bv, ordered, names, resolved),
+                address_names=places,
             )
+        self.phase("writing")  # the last moment to cancel: nothing is written before it
         adapter.write_text_file(self.path, text, bom=self.fmt.name == "csv")
+        done = f"Exported {_plural(len(items), 'work item')} to {self.path}."
         if self.fmt.mergeable:
-            adapter.record_export(self.bv, items)
-        self.notify(f"Exported {_plural(len(items), 'work item')} to {self.path}.")
+            try:
+                adapter.record_export(self.bv, items)
+            except CapacityError:
+                self.notify(
+                    f"{done} The list is too large to be remembered as a merge base, so merging this file "
+                    "later will not treat missing items as deleted.",
+                    warning=True,
+                )
+                return
+        self.notify(done)
+
+
+class _ImportTask(_LockedTask):
+    """Add the items of a file that are not in the list yet."""
+
+    TITLE = "Import Items"
+
+    def __init__(self, bv: Any, lock: threading.Lock, path: str) -> None:
+        super().__init__(bv, lock, "Work List: importing items", True)
+        self.path = path
+
+    def work(self) -> None:
+        bv = self.bv
+        name = os.path.basename(self.path)
+        self.phase("reading the file")
+        result = _read_file(self.path)
+        _log_warnings(bv, name, result.warnings)
+        incoming, moved_from = adapter.relocate_incoming(bv, result)
+        store = _load(bv)
+        incoming, shifted_from = _from_recorded_base(bv, incoming, result)
+        self.phase("looking up functions")
+        # A file without a func_addr column: the items get the function containing their address.
+        incoming = follow_functions(incoming, result.columns, (), lambda addr: adapter.function_start(bv, addr))
+        self.phase("saving")  # the last moment to cancel: nothing is changed before it
+        summary = store.add_new(incoming)
+        if summary.added:
+            _save(bv, store, [store.get(item_id).addr for item_id in summary.added])
+        lines = [f"Added {_plural(len(summary.added), 'work item')} from {name}."]
+        if summary.unchanged:
+            lines.append(f"{_plural(len(summary.unchanged), 'item')} already in the list.")
+        if summary.conflicting:
+            lines.append(
+                f"{_plural(len(summary.conflicting), 'item')} skipped because the list has an item with the "
+                "same id and different content (Merge Changes... combines them)."
+            )
+        if result.skipped:
+            lines.append(f"{_plural(result.skipped, 'entry', 'entries')} could not be read (see the log).")
+        lines += _file_notes(bv, result, moved_from)
+        if shifted_from is not None:
+            lines.append(_shift_note(shifted_from, adapter.view_base(bv)))
+        self.notify("\n".join(lines))
+
+
+class _RefreshLinksTask(_LockedTask):
+    """Recompute the function of every item from its address."""
+
+    TITLE = "Refresh Function Links"
+
+    def __init__(self, bv: Any, lock: threading.Lock) -> None:
+        super().__init__(bv, lock, "Work List: refreshing function links", True)
+
+    def work(self) -> None:
+        store = _load(self.bv)
+        items = store.items()
+        changed = []
+        shown = -1
+        for index, item in enumerate(items):
+            percent = index * 100 // len(items)
+            if percent != shown:
+                shown = percent
+                self.phase(f"{percent}%")
+            if item.addr is None:
+                continue
+            start = adapter.function_start(self.bv, item.addr)
+            if start != item.func_addr:
+                store.update(item.id, func_addr=start)
+                changed.append(item)
+        self.check_cancelled()  # nothing is changed before this point
+        if changed:
+            _save(self.bv, store, [item.addr for item in changed])
+            self.notify(f"Updated the function of {_plural(len(changed), 'work item')}.")
+        else:
+            self.notify("Every work item already has the right function.")
+
+
+class _RemoveDoneTask(_LockedTask):
+    """Back up the list, then delete its done and won't-fix items (confirmed by the user)."""
+
+    TITLE = "Remove Done Items"
+
+    def __init__(self, bv: Any, lock: threading.Lock, store: WorkListStore, closed: list[WorkItem]) -> None:
+        super().__init__(bv, lock, "Work List: removing done items", True)
+        self.store = store
+        self.closed = closed
+
+    def work(self) -> None:
+        self.phase("backing up the list")  # the last moment to cancel: nothing is changed before it
+        adapter.backup_current(self.bv, "before Remove Done Items")
+        self.show("saving")
+        for item in self.closed:
+            self.store.delete(item.id)
+        _save(self.bv, self.store, [item.addr for item in self.closed])
+        self.notify(f"Removed {_plural(len(self.closed), 'work item')}.")
 
 
 def _export_command(fmt: _ExportFormat) -> Callable[[Any], None]:
@@ -1289,32 +1475,7 @@ def _from_recorded_base(bv: Any, incoming: list[WorkItem], result: LoadResult) -
 @_command("Import Items")
 def import_items(bv: Any) -> None:
     path = _ask_open("Import work items from a Work List JSON or CSV file", _IMPORT_FILTER)
-    name = os.path.basename(path)
-    result = _read_file(path)
-    _log_warnings(bv, name, result.warnings)
-    incoming, moved_from = adapter.relocate_incoming(bv, result)
-    with _exclusive(bv):
-        store = _load(bv)
-        incoming, shifted_from = _from_recorded_base(bv, incoming, result)
-        # A file without a func_addr column: the items get the function containing their address.
-        incoming = follow_functions(incoming, result.columns, (), lambda addr: adapter.function_start(bv, addr))
-        summary = store.add_new(incoming)
-        if summary.added:
-            _save(bv, store, [store.get(item_id).addr for item_id in summary.added])
-    lines = [f"Added {_plural(len(summary.added), 'work item')} from {name}."]
-    if summary.unchanged:
-        lines.append(f"{_plural(len(summary.unchanged), 'item')} already in the list.")
-    if summary.conflicting:
-        lines.append(
-            f"{_plural(len(summary.conflicting), 'item')} skipped because the list has an item with the "
-            "same id and different content (Merge Changes... combines them)."
-        )
-    if result.skipped:
-        lines.append(f"{_plural(result.skipped, 'entry', 'entries')} could not be read (see the log).")
-    lines += _file_notes(bv, result, moved_from)
-    if shifted_from is not None:
-        lines.append(_shift_note(shifted_from, adapter.view_base(bv)))
-    _message(bv, "Import Items", "\n".join(lines))
+    _start(lambda lock: _ImportTask(bv, lock, path), bv)  # reads, matches and saves in the background
 
 
 def _merge_summary(merge: MergeResult, prefer: Side, resolutions: dict[str, Any]) -> str:
@@ -1495,7 +1656,11 @@ def merge_changes(bv: Any) -> None:
         prefer, resolutions = Side.LOCAL, {}
         if merge.conflicts:
             report = conflicts_to_markdown(
-                merge.conflicts, title=f"Merge conflicts with {name}", max_rows=REPORT_ROW_LIMIT
+                merge.conflicts,
+                title=f"Merge conflicts with {name}",
+                max_rows=REPORT_ROW_LIMIT,
+                max_note_chars=REPORT_NOTE_LIMIT,
+                max_detail_chars=REPORT_DETAIL_BUDGET,
             )
             _show_markdown(bv, "Work List: Merge Conflicts", report, report)
             answer = _ask_choice(
@@ -1670,21 +1835,47 @@ class SidebarRow:
     sort_keys: tuple[Any, ...]
 
 
-def sidebar_rows(bv: Any, query: str = "", open_only: bool = True) -> tuple[list[SidebarRow], str]:
-    """Rows for the sidebar and a status line (counts, or why nothing is shown)."""
+@dataclass(frozen=True)
+class SidebarData:
+    """What the sidebar shows of one stored list, read once per revision.
+
+    ``message`` is set (and nothing else is shown) when the list cannot be used;
+    ``functions`` maps item ids to the names of their functions.
+    """
+
+    items: tuple[WorkItem, ...] = ()
+    functions: Any = None
+    problem: str | None = None
+    message: str | None = None
+
+
+def sidebar_data(bv: Any) -> SidebarData:
+    """Read the stored list and the function names of its items (the expensive part of a refresh)."""
     try:
         store, report = adapter.load_store(bv)
     except Exception as exc:  # pragma: no cover - load_store does not raise for stored data
-        return [], f"The work list cannot be read: {exc}"
+        return SidebarData(message=f"The work list cannot be read: {exc}")
     if report.read_only:
-        return [], "This list was written by a newer Work List; update Work List to see it."
+        return SidebarData(message="This list was written by a newer Work List; update Work List to see it.")
+    items = store.items()
+    name_of = _function_namer(bv, items)
+    return SidebarData(tuple(items), {item.id: name_of(item) for item in items}, report.problem)
+
+
+def sidebar_filter(data: SidebarData, query: str = "", open_only: bool = True) -> tuple[list[SidebarRow], str]:
+    """Rows for the sidebar and a status line, from data already read (pure Python, no view access)."""
+    if data.message is not None:
+        return [], data.message
     try:
         criteria = parse_query(query) if query.strip() else Filter()
     except ValidationError as exc:
         return [], f"Search: {exc}"
-    items = store.items()
-    name_of = _function_namer(bv, items)
-    found = store.filter(criteria, function_name_of=name_of)
+    functions = data.functions or {}
+
+    def name_of(item: WorkItem) -> str:
+        return functions.get(item.id, "")
+
+    found = criteria.apply(data.items, name_of)
     if open_only:
         found = [item for item in found if item.is_open]
     ordered = REPORT_ORDER.apply(found)
@@ -1710,10 +1901,15 @@ def sidebar_rows(bv: Any, query: str = "", open_only: bool = True) -> tuple[list
             ", ".join(item.labels).casefold(),
         )
         rows.append(SidebarRow(item.id, item.addr, cells, keys))
-    status = f"{len(rows)} of {_plural(len(store), 'work item')} shown"
-    if report.problem:
-        status += " - " + report.problem
+    status = f"{len(rows)} of {_plural(len(data.items), 'work item')} shown"
+    if data.problem:
+        status += " - " + data.problem
     return rows, status
+
+
+def sidebar_rows(bv: Any, query: str = "", open_only: bool = True) -> tuple[list[SidebarRow], str]:
+    """Rows for the sidebar and a status line (counts, or why nothing is shown)."""
+    return sidebar_filter(sidebar_data(bv), query, open_only)
 
 
 def _sidebar_icon(QImage: Any, QPainter: Any, QColor: Any, QPen: Any) -> Any:
@@ -1772,6 +1968,8 @@ def _register_sidebar() -> bool:
             self.bv = data
             self._token: Any = object()
             self._shown: Any = None  # what the table shows, to skip rebuilding it when nothing changed
+            self._data: SidebarData | None = None  # the list as read, reused while it is unchanged
+            self._data_key: Any = None  # (revision token, image base) the data was read at
             self.search = QLineEdit(self)
             self.search.setPlaceholderText("Search: words, status:open, label:x, owner:name, fn:name")
             self._debounce = QTimer(self)  # refresh once typing pauses, not on every key
@@ -1797,6 +1995,7 @@ def _register_sidebar() -> bool:
             self.table.customContextMenuRequested.connect(self._menu)
             self.table.cellDoubleClicked.connect(lambda row, _column: self.activate(row))
             self.status = QLabel("", self)
+            self.status.setTextFormat(Qt.PlainText)  # the status quotes stored data: never render it as HTML
             self.status.setWordWrap(True)
             top = QHBoxLayout()
             top.addWidget(self.search)
@@ -1819,6 +2018,7 @@ def _register_sidebar() -> bool:
                     data = view_frame.getCurrentViewInterface().getData()
             self.bv = data
             self._shown = None
+            self._data = None
             self.refresh()
 
         def _poll(self) -> None:
@@ -1847,20 +2047,34 @@ def _register_sidebar() -> bool:
                     return True
             return False
 
-        def refresh(self) -> None:
-            """Reload the rows; keep the selected item and the scroll position.
+        def _current_data(self, force: bool) -> SidebarData:
+            """The list and its function names, read again only when the list or the base changed."""
+            try:
+                key: Any = (adapter.revision_token(self.bv), adapter.view_base(self.bv))
+                self._token = key[0]
+            except Exception:
+                key = object()  # unknown: read the list again
+            if force or self._data is None or key != self._data_key:
+                self._data = sidebar_data(self.bv)
+                self._data_key = key
+            return self._data
 
-            Nothing is rebuilt when the rows did not change (the revision poll, an
-            action that changed nothing shown).
+        def refresh(self, force: bool = False) -> None:
+            """Show the rows; keep the selected item and the scroll position.
+
+            The list is read again only when its revision token or the image base
+            changed (or ``force``); typing a search or toggling the check box filters
+            the rows already read.  Nothing is rebuilt when the rows did not change
+            (the revision poll, an action that changed nothing shown).
             """
             if self.bv is None:
                 self.table.setRowCount(0)
                 self._shown = None
+                self._data = None
                 self.status.setText("Open a binary to see its work list.")
                 return
-            with contextlib.suppress(Exception):
-                self._token = adapter.revision_token(self.bv)
-            rows, status = sidebar_rows(self.bv, self.search.text(), self.open_only.isChecked())
+            data = self._current_data(force)
+            rows, status = sidebar_filter(data, self.search.text(), self.open_only.isChecked())
             shown = (tuple((row.item_id, row.addr, row.cells) for row in rows), status)
             if shown == self._shown:
                 return
@@ -1940,7 +2154,7 @@ def _register_sidebar() -> bool:
                 )
                 menu.addSeparator()
             menu.addAction("Add General Item...", lambda: self._run("Add Item", lambda: add_general_item(self.bv)))
-            menu.addAction("Refresh", lambda: self.refresh())
+            menu.addAction("Refresh", lambda: self.refresh(force=True))
             return menu
 
         def _menu(self, position: Any) -> None:
@@ -2125,7 +2339,9 @@ def _register_settings() -> None:
     settings = bn.Settings()
     settings.register_group(SETTINGS_GROUP, TITLE)
     for key, properties in SETTINGS:
-        if not settings.register_setting(key, json.dumps(properties)):
+        # Binary Ninja refuses (returns False for) a setting that is already registered,
+        # for example by a second installed copy: that is not a failure.
+        if not settings.register_setting(key, json.dumps(properties)) and not settings.contains(key):
             adapter.get_logger().log_warn(f"could not register the setting {key}")
 
 

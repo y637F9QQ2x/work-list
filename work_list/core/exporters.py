@@ -79,6 +79,13 @@ _CSV_DELIMITERS = ",;\t"
 _CSV_PLAIN = MappingProxyType(
     {delimiter: re.compile('[^' + re.escape(delimiter) + '"\r\n]*') for delimiter in _CSV_DELIMITERS}
 )
+_SCAN_WINDOW = 1 << 20
+"""Characters one regular expression or ``find`` call of :func:`_detect_delimiter` examines at most."""
+_LINE_BREAKS = "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+"""The characters :meth:`str.splitlines` splits at."""
+_NON_SPACE = re.compile(r"\S")  # the complement of str.isspace
+_LINE_BREAK = re.compile("[" + _LINE_BREAKS + "]")
+_LAST_BREAK = re.compile(".*[" + _LINE_BREAKS + "]", re.DOTALL)
 _HEX_TOKEN = re.compile(r"(?<![0-9A-Za-z_])0[xX][0-9A-Fa-f]{1,16}(?![0-9A-Za-z_])")
 _MAX_NOTE_LINKS = 20
 _TIMESTAMP_FIELDS = ("created", "updated")
@@ -185,15 +192,25 @@ def parse_csv_records(
         return records
     while True:
         if pos < end and text[pos] == '"':
-            match = _CSV_QUOTED.match(text, pos)
-            if match is None:
+            # A legal field is at most 2 * max_field_length + 2 characters long (every
+            # doubled quote gives one character), so the match never scans further.
+            cap = pos + 2 * max_field_length + 2
+            match = _CSV_QUOTED.match(text, pos, min(end, cap))
+            if match is None or (match.end() == cap and cap < end and text[cap] == '"'):
+                # Nothing closes the field within the bound, or its "closing" quote is
+                # the first half of a doubled quote that straddles the bound.
+                if cap < end:
+                    raise ParseError(
+                        f"a field on line {_line_of(text, pos)} is longer than {max_field_length} characters"
+                    )
                 raise ParseError(f"unterminated quoted field starting on line {_line_of(text, pos)}")
             value = match.group(1).replace('""', '"')
             pos = match.end()
             if pos < end and text[pos] not in ends:
                 raise ParseError(f"unexpected text after a closing quote on line {_line_of(text, pos)}")
         else:
-            match = plain.match(text, pos)
+            # One character more than a legal field: the length check below rejects it.
+            match = plain.match(text, pos, min(end, pos + max_field_length + 1))
             assert match is not None  # the pattern also matches the empty string
             value = match.group()
             pos = match.end()
@@ -273,15 +290,50 @@ def _csv_header(record: list[str], strict: bool, diagnostics: _Diagnostics, need
 
 
 def _detect_delimiter(text: str) -> str:
-    """``,`` unless the header line has no comma but semicolons or tabs."""
-    for line in text.splitlines():
-        if line.strip():
+    """``,`` unless the header line has no comma but semicolons or tabs.
+
+    The header line is the first line (as :meth:`str.splitlines` splits) that is not
+    blank.  The text is scanned in windows of :data:`_SCAN_WINDOW` characters, so no
+    single call works on a whole large input and no list of lines is built.  Every
+    match is one character long, so the windows need no overlap.
+    """
+    window = _SCAN_WINDOW
+    size = len(text)
+    pos = 0
+    tab = False  # a tab in the leading whitespace of the current line
+    start = -1
+    while pos < size:  # find the first character that is not whitespace
+        end = min(size, pos + window)
+        found = _NON_SPACE.search(text, pos, end)
+        stop = found.start() if found is not None else end
+        last_break = _LAST_BREAK.match(text, pos, stop)
+        line_from = pos
+        if last_break is not None:
+            tab = False
+            line_from = last_break.end()
+        tab = tab or text.find("\t", line_from, stop) >= 0
+        if found is not None:
+            start = found.start()
             break
-    else:
+        pos = end
+    if start < 0:
         return ","
-    if "," in line:
-        return ","
-    return next((candidate for candidate in ";\t" if candidate in line), ",")
+    semicolon = False
+    pos = start
+    while pos < size:  # the rest of that line
+        end = min(size, pos + window)
+        line_break = _LINE_BREAK.search(text, pos, end)
+        stop = line_break.start() if line_break is not None else end
+        if text.find(",", pos, stop) >= 0:
+            return ","
+        semicolon = semicolon or text.find(";", pos, stop) >= 0
+        tab = tab or text.find("\t", pos, stop) >= 0
+        if line_break is not None:
+            break
+        pos = end
+    if semicolon:
+        return ";"
+    return "\t" if tab else ","
 
 
 def _csv_timestamps(values: dict[str, str], strict: bool, notes: list[str]) -> dict[str, str]:
@@ -464,12 +516,38 @@ def _function_of(item: WorkItem, resolved: Mapping[str, int]) -> int | None:
     return item.func_addr if item.func_addr is not None else resolved.get(item.id)
 
 
-def _limit(value: int | None) -> int | None:
+def _limit(value: int | None, name: str = "max_rows") -> int | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError("max_rows must be a positive integer or None")
+        raise ValueError(f"{name} must be a positive integer or None")
     return value
+
+
+def _cut_notes(notes: str, limit: int | None) -> tuple[str, int]:
+    """``(the first limit characters of notes, how many characters were left out)``."""
+    if limit is None or len(notes) <= limit:
+        return notes, 0
+    return notes[:limit], len(notes) - limit
+
+
+def _left_out(count: int) -> str:
+    noun = "character" if count == 1 else "characters"
+    return f"... ({count} more {noun}; export the list to read them)"
+
+
+def _notes_md(notes: str, limit: int | None) -> list[str]:
+    """Lines showing ``notes`` in a code fence, cut to ``limit`` characters (with a note saying so)."""
+    shown, rest = _cut_notes(notes, limit)
+    fence = _fence(shown)
+    lines = [fence, *shown.split("\n"), fence]
+    if rest:
+        lines += ["", _left_out(rest)]
+    return lines
+
+
+def _over_budget(used: int, budget: int | None) -> bool:
+    return budget is not None and used > budget
 
 
 def to_markdown(
@@ -483,6 +561,8 @@ def to_markdown(
     address_names: Mapping[int, str] | None = None,
     resolved_functions: Mapping[str, int] | None = None,
     warnings: Iterable[str] = (),
+    max_note_chars: int | None = None,
+    max_detail_chars: int | None = None,
 ) -> str:
     """Markdown report: summary, a table of the items, then each item's notes.
 
@@ -495,10 +575,14 @@ def to_markdown(
     ``binaryninja://?expr=`` links, which Binary Ninja reports open in the view.
     ``max_rows`` limits the table (the summary still counts every item);
     ``empty_message`` is shown when there are no items and ``warnings`` above the
-    summary.
+    summary.  For reports shown in the UI, ``max_note_chars`` cuts each item's
+    notes and ``max_detail_chars`` stops adding notes sections once their text
+    exceeds it (both say so in the report); None shows everything.
     """
     entries = _items(items)
     limit = _limit(max_rows)
+    note_limit = _limit(max_note_chars, "max_note_chars")
+    budget = _limit(max_detail_chars, "max_detail_chars")
     names = function_names or {}
     labels_of = address_names or {}
     resolved = resolved_functions or {}
@@ -534,12 +618,19 @@ def to_markdown(
     noted = [item for item in shown if item.notes]
     if noted:
         lines += ["", "## Notes"]
-        for item in noted:
-            fence = _fence(item.notes)
-            lines += ["", f"### `{item.short_id}` {_md(item.title)}", "", fence, *item.notes.split("\n"), fence]
-            links = _note_links(item.notes) if link_addresses else ""
+        used = 0
+        for index, item in enumerate(noted):
+            if _over_budget(used, budget):
+                rest = len(noted) - index
+                noun = "item is" if rest == 1 else "items are"
+                lines += ["", f"The notes of {rest} more {noun} not shown here; export the list to read them."]
+                break
+            section = ["", f"### `{item.short_id}` {_md(item.title)}", "", *_notes_md(item.notes, note_limit)]
+            links = _note_links(_cut_notes(item.notes, note_limit)[0]) if link_addresses else ""
             if links:
-                lines += ["", "Addresses in the notes: " + links]
+                section += ["", "Addresses in the notes: " + links]
+            lines += section
+            used += sum(len(line) + 1 for line in section)
     return "\n".join(lines) + "\n"
 
 
@@ -629,15 +720,14 @@ def field_text(item: WorkItem, name: str, limit: int | None = 60) -> str:
     return _value_text(item, name, limit)
 
 
-def _full_value_md(item: WorkItem | None, name: str) -> list[str]:
-    """Lines showing one field of ``item`` completely (notes in a code fence)."""
+def _full_value_md(item: WorkItem | None, name: str, max_note_chars: int | None = None) -> list[str]:
+    """Lines showing one field of ``item`` completely (notes in a code fence, cut to ``max_note_chars``)."""
     if item is None:
         return ["deleted"]
     if name == "notes":
         if not item.notes:
             return ["empty"]
-        fence = _fence(item.notes)
-        return [fence, *item.notes.split("\n"), fence]
+        return _notes_md(item.notes, max_note_chars)
     return [_md(_value_text(item, name, None))]
 
 
@@ -656,18 +746,28 @@ def _more_rows(shown: int, total: int, noun: str) -> list[str]:
 
 
 def conflicts_to_markdown(
-    conflicts: Iterable[Conflict], *, title: str = "Merge conflicts", max_rows: int | None = None
+    conflicts: Iterable[Conflict],
+    *,
+    title: str = "Merge conflicts",
+    max_rows: int | None = None,
+    max_note_chars: int | None = None,
+    max_detail_chars: int | None = None,
 ) -> str:
     """Markdown table describing merge conflicts ("mine" = local, "theirs" = remote).
 
     ``max_rows`` limits the table and the details to the first conflicts (the
-    summary still counts all of them).
+    summary still counts all of them).  For reports shown in the UI,
+    ``max_note_chars`` cuts the notes shown in the details and
+    ``max_detail_chars`` stops adding details once their text exceeds it (both say
+    so in the report); None shows everything.
     """
     entries = list(conflicts)
     for entry in entries:
         if not isinstance(entry, Conflict):
             raise TypeError(f"expected a Conflict, not {type(entry).__name__}")
     limit = _limit(max_rows)
+    note_limit = _limit(max_note_chars, "max_note_chars")
+    budget = _limit(max_detail_chars, "max_detail_chars")
     lines = [f"# {_md(title)}", ""]
     if not entries:
         lines.append("No conflicts.")
@@ -688,13 +788,21 @@ def conflicts_to_markdown(
         lines.append("| " + " | ".join(cells) + " |")
     lines += _more_rows(len(shown), len(entries), "conflicts")
     lines += ["", "## Details"]
-    for entry in shown:
-        shown = entry.local or entry.remote
-        heading = _md(shown.title) if shown is not None else ""
-        lines += ["", f"### `{entry.item_id[:8]}` {heading}".rstrip()]
+    used = 0
+    for index, entry in enumerate(shown):
+        if _over_budget(used, budget):
+            rest = len(shown) - index
+            noun = "conflict is" if rest == 1 else "conflicts are"
+            lines += ["", f"The details of {rest} more {noun} not shown here; the table above lists them."]
+            break
+        subject = entry.local or entry.remote
+        heading = _md(subject.title) if subject is not None else ""
+        section = ["", f"### `{entry.item_id[:8]}` {heading}".rstrip()]
         for name in entry.fields or ("title",):
-            lines += ["", f"**{name}**, mine:", "", *_full_value_md(entry.local, name)]
-            lines += ["", f"**{name}**, theirs:", "", *_full_value_md(entry.remote, name)]
+            section += ["", f"**{name}**, mine:", "", *_full_value_md(entry.local, name, note_limit)]
+            section += ["", f"**{name}**, theirs:", "", *_full_value_md(entry.remote, name, note_limit)]
+        lines += section
+        used += sum(len(line) + 1 for line in section)
     return "\n".join(lines) + "\n"
 
 

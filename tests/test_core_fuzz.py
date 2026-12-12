@@ -12,7 +12,7 @@ from dataclasses import replace
 
 import pytest
 
-from _support import Clock, Ids, mutate, random_item, random_items, random_label, random_text
+from _support import Clock, Ids, json_mutations, mutate, random_item, random_items, random_label, random_text
 from work_list.core.errors import ParseError, ValidationError
 from work_list.core.exporters import (
     conflicts_to_markdown,
@@ -25,8 +25,10 @@ from work_list.core.exporters import (
     to_markdown,
     to_text,
 )
+from work_list.core.lineage import MAX_SNAPSHOTS, ExportEntry, decode_export_index, encode_export_index
 from work_list.core.merge import ConflictKind, Side, three_way_merge
 from work_list.core.models import Priority, Status, WorkItem, normalize_timestamp, parse_address, parse_labels
+from work_list.core.query import build_query, parse_query
 from work_list.core.reader import ByteReader, decode_text
 from work_list.core.store import (
     SORT_KEYS,
@@ -315,6 +317,57 @@ def test_fuzz_load_csv_mutations(strict):
         ids = [item.id for item in result.items]
         assert len(ids) == len(set(ids))
         assert from_csv(to_csv(result.items)) == result.items
+    assert accepted > 0
+
+
+# --------------------------------------------------- stored indexes, queries
+
+
+def test_fuzz_export_index():
+    rng = random.Random(SEED)
+    entries = [ExportEntry("a" * 32, "2026-01-01T00:00:00Z", 3, "merge"), ExportEntry("b" * 32, "", 0, "export")]
+    accepted = 0
+    for mutated in json_mutations(rng, encode_export_index(entries), ITERATIONS):
+        try:
+            result = decode_export_index(mutated)
+        except ParseError:
+            continue
+        accepted += 1
+        assert len(result) <= MAX_SNAPSHOTS and all(isinstance(entry, ExportEntry) for entry in result)
+        assert decode_export_index(encode_export_index(result)) == result
+    assert accepted > 0
+
+
+_QUERY_TOKENS = [
+    "status:open", "prio:high+", "owner:-", 'label:"x"', "fn:", "\\", '"', ",", "+", "-", "a", "owner:", "status:",
+    "label:", "tag:y", "status:done,todo", 'owner:"none"', "owner:none", "priority:low,critical", 'fn:"a b"', ":",
+]
+
+
+def test_fuzz_query():
+    """Search text never raises anything but ValidationError; the Filter fields survive build_query."""
+    rng = random.Random(SEED)
+    accepted = 0
+    for _ in range(ITERATIONS):
+        text = ""
+        for _ in range(rng.randint(0, 6)):
+            part = rng.choice(_QUERY_TOKENS) if rng.random() < 0.7 else random_text(rng, 1, 4, 'ab:"\\ ,+-\xe9')
+            text += rng.choice([" ", " ", ""]) + part
+        try:
+            criteria = parse_query(text)
+        except ValidationError:
+            continue
+        accepted += 1
+        query = build_query(
+            status=",".join(sorted(member.value for member in criteria.status or ())),
+            priority=",".join(sorted(member.value for member in criteria.priority or ())),
+            owner=criteria.owner,
+            labels=sorted(criteria.label or ()),
+            function=criteria.function or "",
+        )
+        rebuilt = parse_query(query)
+        fields = ("status", "priority", "owner", "label", "function")
+        assert [getattr(rebuilt, name) for name in fields] == [getattr(criteria, name) for name in fields], (text, query)
     assert accepted > 0
 
 

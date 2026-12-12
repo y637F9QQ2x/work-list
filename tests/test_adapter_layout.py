@@ -310,7 +310,38 @@ class TestBackupDescriptions:
     def test_backup_current_failure(self, view, monkeypatch):
         adapter.save_store(view, _store(make_item("a")))
         monkeypatch.setattr(adapter, "backup_document", lambda *a: (_ for _ in ()).throw(adapter.WorkListError("big")))
-        assert adapter.backup_current(view) is False and bn.log.find("error", "could not back up")
+        with pytest.raises(adapter.AdapterError, match=r"could not back up the stored work list \(big\); nothing was changed"):
+            adapter.backup_current(view)
+        assert bn.log.find("error", "could not back up") and adapter.list_backups(view) == []
+
+    @pytest.mark.parametrize("layout", ["items", "document"])
+    def test_backup_current_fails_when_the_backup_cannot_be_stored(self, view, monkeypatch, layout):
+        if layout == "items":
+            adapter.save_store(view, _store(make_item("a")))
+        else:
+            view.store_metadata(adapter.METADATA_KEY, encode_document([make_item("a")]))
+        original = view.store_metadata
+
+        def failing(key, value, *args, **kwargs):
+            if key.startswith(adapter.BACKUP_METADATA_KEY):
+                raise RuntimeError("disk full")
+            original(key, value)
+
+        monkeypatch.setattr(view, "store_metadata", failing)
+        with pytest.raises(adapter.AdapterError, match="could not back up the stored work list"):
+            adapter.backup_current(view)
+        assert bn.log.find("error", "could not back up the stored work list: disk full")
+
+    def test_a_list_too_large_for_an_escaped_backup_is_backed_up(self, view, monkeypatch):
+        from work_list.core import layout as layout_module
+
+        notes = "\u4e2d\u6587" * 150  # 300 characters, 1800 as \\u escapes
+        adapter.save_store(view, _store(*[make_item(f"i{n}", notes=notes) for n in range(4)]))
+        monkeypatch.setattr(layout_module, "MAX_INPUT_BYTES", 4000)  # below the escaped size, above the length
+        assert adapter.backup_current(view, "before a change") is True
+        ((_, backup),) = adapter.list_backups(view)
+        assert len(backup) <= 4000 and not backup.isascii()
+        assert [item.notes for item in adapter.read_stored(view, backup).items] == [notes] * 4
 
     def test_descriptions_follow_the_rotation(self, view):
         for number in range(10):
@@ -343,6 +374,75 @@ class TestBackupDescriptions:
         view.store_metadata(adapter.METADATA_KEY, "broken")
         _, report = adapter.load_store(view)
         assert report.backed_up and bn.log.find("warn", "could not record when the backup was made: no room")
+
+
+class TestValuesBinaryNinjaCannotConvert:
+    """query_metadata can raise more than KeyError (deep arrays, unknown types, bad text)."""
+
+    @staticmethod
+    def _failing(view, monkeypatch, failures):
+        real = view.query_metadata
+
+        def query(key):
+            if key in failures:
+                raise failures[key]
+            return real(key)
+
+        monkeypatch.setattr(view, "query_metadata", query)
+
+    def test_one_bad_value_does_not_make_the_list_unusable(self, view, monkeypatch):
+        adapter.save_store(view, _store(make_item("ok", "Fine"), make_item("deep", "Deep")))
+        view.store_metadata(adapter.BACKUP_KEYS[0], "a backup")
+        self._failing(
+            view,
+            monkeypatch,
+            {ITEM + "deep": RecursionError("maximum recursion depth exceeded"), adapter.BACKUP_KEYS[0]: TypeError()},
+        )
+        unreadable = adapter._query(view, ITEM + "deep")
+        assert isinstance(unreadable, adapter._Unreadable) and "RecursionError" in unreadable.reason
+        assert unreadable == adapter._query(view, ITEM + "deep") and len({unreadable, adapter._query(view, ITEM + "deep")}) == 1
+        store, report = adapter.load_store(view)  # does not raise
+        assert store.ids() == ["ok"] and report.result.skipped == 1
+        assert "1 stored work item cannot be read" in report.problem
+        assert bn.log.find("warn", "stored work item 'deep' skipped")
+        assert adapter.peek(view) is not None and [item.id for item in adapter.peek(view).items] == ["ok"]
+        store.update("ok", title="Still fine")
+        adapter.save_store(view, store)
+        assert ITEM + "deep" in view.metadata_store  # left untouched
+        assert adapter.load_store(view)[0].get("ok").title == "Still fine"
+        assert adapter.backup_current(view, "before a change") is True  # the bad slot does not block backups
+        assert adapter.BACKUP_KEYS[0] not in [key for key, _, _ in adapter.describe_backups(view)]
+
+    def test_an_unreadable_old_document_is_never_taken_for_backed_up(self, view, monkeypatch):
+        view.store_metadata(adapter.METADATA_KEY, encode_document([make_item("a")]))
+        view.store_metadata(adapter.BACKUP_METADATA_KEY, "a backup")
+        error = TypeError("unknown metadata type")
+        self._failing(view, monkeypatch, {adapter.METADATA_KEY: error, adapter.BACKUP_METADATA_KEY: error})
+        store, report = adapter.load_store(view)
+        assert len(store) == 0 and "is a _Unreadable" in report.error
+        with pytest.raises(adapter.AdapterError, match="could not back up"):
+            adapter.backup_current(view)  # equal reasons, but an unreadable value is never a copy
+        adapter.save_store(view, _store(make_item("new")))
+        assert adapter.METADATA_KEY in view.metadata_store  # not removed: it could not be backed up
+        assert bn.log.find("error", "could not be backed up, so it is left in place")
+
+    def test_unreadable_lineage_values(self, view, monkeypatch):
+        revision = adapter.record_export(view, [make_item("a")])
+        key = adapter.EXPORT_METADATA_PREFIX + revision
+        self._failing(view, monkeypatch, {adapter.EXPORTS_METADATA_KEY: TypeError(), key: UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")})
+        assert adapter.merge_candidates(view) == []
+        assert bn.log.find("warn", "the list of recorded exports cannot be read")
+        monkeypatch.undo()
+        self._failing(view, monkeypatch, {key: UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")})
+        assert adapter.merge_candidates(view) == []  # the snapshot cannot be read
+        assert adapter.record_export(view, [make_item("a")]) == revision  # so it is written again
+        monkeypatch.undo()
+        (snapshot,) = adapter.merge_candidates(view)
+        assert snapshot.revision == revision
+
+    def test_a_view_without_metadata_access_still_raises(self):
+        with pytest.raises(AttributeError):
+            adapter._query(object(), adapter.INDEX_METADATA_KEY)
 
 
 class TestDecodeCache:

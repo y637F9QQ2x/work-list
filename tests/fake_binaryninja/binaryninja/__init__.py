@@ -83,7 +83,11 @@ __all__ = [
 
 
 # --------------------------------------------------------------------- enums
-# Values copied from binaryninja/enums.py.
+# Only the members Work List uses.  Their names and numbers are the interface
+# constants of the public Binary Ninja Python API (``binaryninja.enums``, MIT
+# License, Copyright (c) Vector 35 Inc.), so that the plugin sees the same values;
+# tests/test_api_conformance.py compares them with a local installation.  No other
+# part of that API is reproduced here.
 
 
 class SymbolType(enum.IntEnum):
@@ -795,7 +799,7 @@ class FakeBinaryView:
 
     def read(self, addr: int, length: int) -> bytes:
         if addr < 0 or length < 0:
-            raise ValueError("length and address must both be positive")
+            raise ValueError(f"cannot read {length} bytes at {addr}: negative address or length")
         offset = addr - self._start
         if offset < 0:
             return b""
