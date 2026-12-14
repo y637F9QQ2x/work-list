@@ -140,6 +140,13 @@ class TestSidebar:
         widget.notifyViewChanged(Frame())
         assert widget.bv is None
 
+    def test_go_to_address_keeps_the_address_of_the_row_clicked(self, widget, view):
+        menu = widget.build_menu(0)  # "Open item" at 0x400110
+        widget.sort_by(3)  # the table is rebuilt while the menu is open: row 0 now holds another item
+        assert _titles(widget)[0] == "General"
+        {action.text(): action for action in menu.actions()}["Go to Address"].trigger()
+        assert view.navigations and view.navigations[-1][1] == 0x400110
+
     def test_context_menu_actions(self, widget, view):
         actions = {action.text(): action for action in widget.build_menu(0).actions()}
         assert list(actions) == ["Go to Address", "Edit...", "Set Status", "Delete...", "", "Add General Item...", "Refresh"]

@@ -22,6 +22,7 @@ skipped and reported as warnings instead.
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
@@ -837,7 +838,10 @@ def _parse_int(text: str) -> int:
 def _parse_float(text: str) -> float:
     if len(text) > _MAX_FLOAT_LENGTH:
         raise ParseError("JSON number is too long")
-    return float(text)
+    value = float(text)
+    if not math.isfinite(value):  # 1e999 overflows to inf, which no JSON writer accepts
+        raise ParseError("JSON number is out of range")
+    return value
 
 
 def _reject_constant(name: str) -> Any:

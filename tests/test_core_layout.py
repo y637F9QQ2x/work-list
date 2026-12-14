@@ -635,3 +635,9 @@ def test_fuzz_backup_index():
         except ParseError:
             continue
         assert all(isinstance(entry, BackupInfo) for entry in entries)
+
+
+def test_a_backup_keeps_an_out_of_range_number_as_text():
+    value = '{"format":"work-list-item","schema":2,"item":{"id":"bad1","title":1e999}}'
+    text = layout_module.backup_document([], {"bad1": value})  # used to raise a bare ValueError
+    assert json.loads(text)["items"] == [value]

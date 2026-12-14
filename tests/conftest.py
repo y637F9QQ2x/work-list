@@ -40,10 +40,15 @@ def _fresh_fake_api():
     _clear_adapter_caches()
 
 
+_ADAPTER_CACHES = (
+    "_LOGGERS", "_SESSION_LOCKS", "_SNAPSHOTS", "_REPORTED", "_PROTECTED", "_DECODED", "_INDEXES", "_UNCOPIED",
+)
+
+
 def _clear_adapter_caches() -> None:
     for name, module in list(sys.modules.items()):
         if name.endswith("work_list.bn_adapter") and module is not None:
-            for cache in ("_LOGGERS", "_SESSION_LOCKS", "_SNAPSHOTS", "_REPORTED", "_PROTECTED", "_DECODED", "_INDEXES"):
+            for cache in _ADAPTER_CACHES:
                 getattr(module, cache).clear()
 
 

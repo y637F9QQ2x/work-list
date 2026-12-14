@@ -2160,6 +2160,10 @@ def _register_sidebar() -> bool:
             if addr is not None and self.bv is not None:
                 adapter.navigate(self.bv, addr)
 
+        def _go_to(self, addr: int) -> None:
+            if self.bv is not None:
+                adapter.navigate(self.bv, addr)
+
         def _run(self, title: str, action: Callable[[], None]) -> None:
             _command(title)(lambda _bv: action())(self.bv)
             self.refresh()
@@ -2173,7 +2177,7 @@ def _register_sidebar() -> bool:
             menu = QMenu(self)
             if item_id is not None:
                 if addr is not None:
-                    menu.addAction("Go to Address", lambda: self._navigate(row))
+                    menu.addAction("Go to Address", lambda: self._go_to(addr))  # the rows may be rebuilt while the menu is open
                 menu.addAction("Edit...", lambda: self._run("Edit Item", lambda: edit_item_by_id(self.bv, item_id)))
                 statuses = menu.addMenu("Set Status")
                 for status in Status:

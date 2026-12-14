@@ -955,3 +955,10 @@ class TestItemByItemEncoding:
         monkeypatch.setattr(store_module, "_dump_document", lambda *args, **kwargs: calls.append(kwargs) or real(*args, **kwargs))
         encode_document([make_item("a")], indent=2, ensure_ascii=False)
         assert calls == [{"indent": 2, "ensure_ascii": False}]
+
+
+def test_an_out_of_range_number_is_a_parse_error():
+    for text in ("1e999", "-1e999", '{"a": [1E400]}'):
+        with pytest.raises(ParseError, match="out of range"):
+            store_module.parse_json(text)
+    assert store_module.parse_json("1.5e300") == 1.5e300

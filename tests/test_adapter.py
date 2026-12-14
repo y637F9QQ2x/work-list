@@ -794,6 +794,25 @@ class TestFiles:
             adapter.write_text_file(str(tmp_path / "out.md"), "x")
         assert os.listdir(tmp_path) == []
 
+    def test_write_text_file_leaves_no_temporary_file_next_to_a_read_only_target(self, tmp_path, monkeypatch):
+        path = tmp_path / "out.csv"
+        path.write_bytes(b"old")
+        os.chmod(path, stat.S_IREAD)  # copymode makes the temporary file read-only as well
+        real = os.replace
+
+        def fail(src, dst):
+            raise PermissionError("access denied")  # what Windows does for a read-only target
+
+        monkeypatch.setattr(adapter.os, "replace", fail)
+        try:
+            with pytest.raises(PermissionError):
+                adapter.write_text_file(str(path), "new")
+            assert os.listdir(tmp_path) == ["out.csv"] and path.read_bytes() == b"old"
+        finally:
+            monkeypatch.setattr(adapter.os, "replace", real)
+            for name in os.listdir(tmp_path):
+                os.chmod(tmp_path / name, stat.S_IREAD | stat.S_IWRITE)
+
     def test_write_text_file_into_a_missing_folder(self, tmp_path):
         with pytest.raises(OSError):
             adapter.write_text_file(str(tmp_path / "nope" / "out.md"), "x")

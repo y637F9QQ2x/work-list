@@ -537,3 +537,105 @@ class TestDecodeCache:
         store, report = adapter.load_store(view)
         assert store.get("x").addr == 0x400110 and report.relocated_from == 0x10000
         assert bn.log.find("info", "the image base changed from 0x10000 to 0x400000")
+
+
+class TestRemediationRegressions:
+    def test_an_out_of_range_number_in_an_unreadable_value_does_not_break_loading(self, view):
+        adapter.save_store(view, _store(make_item("ok", "Fine")))
+        bad = '{"format":"work-list-item","schema":2,"item":{"id":"bad1","title":1e999}}'
+        view.store_metadata(ITEM + "bad1", bad)
+        store, report = adapter.load_store(view)  # used to raise a bare ValueError (inf)
+        assert store.ids() == ["ok"] and report.result.skipped == 1 and report.backed_up
+        assert "1e999" in view.metadata_store[adapter.BACKUP_KEYS[0]]  # kept as its text
+        assert adapter.backup_current(view, "before a change") is True
+
+    def test_the_list_cannot_grow_past_what_can_be_backed_up(self, view, monkeypatch):
+        monkeypatch.setattr(adapter, "MAX_INPUT_BYTES", 4_000)
+        store = _store(*[make_item(f"i{n}", f"Item {n}", notes="x" * 900) for n in range(3)])
+        adapter.save_store(view, store)
+        before = dict(view.metadata_store)
+        store.create("One too many", notes="y" * 900)
+        with pytest.raises(adapter.AdapterError, match="more than can be exported or backed up"):
+            adapter.save_store(view, store)
+        assert view.metadata_store == before  # nothing was changed
+        monkeypatch.setattr(adapter, "MAX_INPUT_BYTES", 2_000)  # already too large: shrinking is still allowed
+        store, _ = adapter.load_store(view)
+        store.delete("i0")
+        adapter.save_store(view, store)
+        assert _ids(view) == ["i1", "i2"]
+
+    def test_backup_rotation_compacts_around_empty_slots(self, view):
+        keys = adapter.BACKUP_KEYS
+        old = [f"old {n}" for n in range(len(keys))]
+        for key, value in zip(keys, old):
+            view.store_metadata(key, value)
+        view.remove_metadata(keys[1])
+        assert adapter._backup(view, "new") is True
+        stored = [view.metadata_store.get(key) for key in keys]
+        expected = ["new", old[0]] + old[2:]
+        assert stored == expected[: len(keys)]  # no backup twice, none dropped while a slot was free
+        view.remove_metadata(keys[0])
+        view.remove_metadata(keys[1])
+        assert adapter._backup(view, "newer") is True
+        stored = [view.metadata_store.get(key) for key in keys]
+        assert stored == ["newer"] + old[2:] + [None]
+
+    def test_an_unreadable_backup_slot_is_not_overwritten(self, view, monkeypatch):
+        keys = adapter.BACKUP_KEYS
+        for key in keys[:3]:
+            view.store_metadata(key, f"value of {key}")
+        real = view.query_metadata
+
+        def query(key):
+            if key == keys[1]:
+                raise TypeError("unknown metadata type")
+            return real(key)
+
+        monkeypatch.setattr(view, "query_metadata", query)
+        assert adapter._backup(view, "new") is True
+        assert view.metadata_store[keys[1]] == f"value of {keys[1]}"  # left alone
+        assert [view.metadata_store.get(key) for key in (keys[0], keys[2], keys[3])] == [
+            "new",
+            f"value of {keys[0]}",
+            f"value of {keys[2]}",
+        ]
+
+    def test_a_load_racing_a_save_never_caches_the_old_list_under_the_new_token(self, view, monkeypatch):
+        adapter.save_store(view, _store(make_item("a", "First")))
+        real = adapter._read_layout
+        racing = [True]
+
+        def read_layout(bv):
+            layout = real(bv)
+            if racing:
+                racing.clear()  # another thread saves right after this read
+                adapter.save_store(view, _store(make_item("a", "First"), make_item("b", "Second")))
+            return layout
+
+        adapter._SNAPSHOTS.clear()
+        monkeypatch.setattr(adapter, "_read_layout", read_layout)
+        adapter.load_store(view)
+        assert not racing
+        assert [item.id for item in adapter.peek(view).items] == ["a", "b"]
+
+    def test_the_load_report_does_not_claim_a_backup_that_was_not_made(self, view, monkeypatch):
+        adapter.save_store(view, _store(make_item("ok", "Fine")))
+        view.store_metadata(ITEM + "bad", "not json")
+        real = view.store_metadata
+
+        def store_metadata(key, value):
+            if key in adapter.BACKUP_KEYS:
+                raise RuntimeError("the database is read-only")
+            real(key, value)
+
+        monkeypatch.setattr(view, "store_metadata", store_metadata)
+        _, report = adapter.load_store(view)
+        assert report.first and not report.backed_up
+        assert adapter.BACKUP_METADATA_KEY not in report.problem and "no backup copy" in report.problem
+        assert bn.log.find("warn", "not copied to a backup")
+        _, again = adapter.load_store(view)  # later reads (the sidebar) say the same
+        assert not again.first and again.problem == report.problem
+        monkeypatch.setattr(view, "store_metadata", real)
+        adapter._REPORTED.clear()  # as in a new session: the backup is made now
+        _, fixed = adapter.load_store(view)
+        assert fixed.backed_up and adapter.BACKUP_METADATA_KEY in fixed.problem

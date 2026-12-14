@@ -38,6 +38,7 @@ import locale
 import os
 import secrets
 import shutil
+import stat
 import threading
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterable, Iterator
@@ -158,6 +159,7 @@ _SNAPSHOTS: dict[int, Snapshot] = {}
 _SNAPSHOTS_GUARD = threading.Lock()
 _REPORTED: dict[int, Any] = {}
 _REPORTED_GUARD = threading.Lock()
+_UNCOPIED: dict[int, Any] = {}  # per session: the unreadable values no backup copy could be made of
 _PROTECTED: dict[int, Any] = {}
 _PROTECTED_GUARD = threading.Lock()
 _DECODED: dict[int, dict[str, tuple[Any, StoredItem | _Failure]]] = {}
@@ -536,7 +538,9 @@ def _backup(bv: Any, raw: Any, origin: str = "") -> bool:
     Nothing is written when one of the slots already holds the value.  ``origin``
     says why the backup was made; it is recorded with the time in
     :data:`BACKUP_INFO_METADATA_KEY`.  Slots whose value cannot be read are not
-    moved (like empty slots), so one bad slot cannot make every later backup fail.
+    moved or overwritten: the readable backups move down past them and past empty
+    slots (so no backup is kept twice), and one bad slot cannot make every later
+    backup fail.  Only when every slot is unreadable is the newest one overwritten.
     """
     if not _present(raw):
         get_logger(bv).log_error(f"could not back up the stored work list: the stored value cannot be read ({raw!r})")
@@ -545,15 +549,19 @@ def _backup(bv: Any, raw: Any, origin: str = "") -> bool:
         existing = [_query(bv, key) for key in BACKUP_KEYS]
         if any(_same_value(value, raw) for value in existing):
             return False
-        for index in range(len(BACKUP_KEYS) - 1, 0, -1):
-            if _present(existing[index - 1]):
-                bv.store_metadata(BACKUP_KEYS[index], existing[index - 1])
-        bv.store_metadata(BACKUP_KEYS[0], raw)
+        slots = [key for key, value in zip(BACKUP_KEYS, existing) if not isinstance(value, _Unreadable)]
+        slots = slots or [BACKUP_KEYS[0]]
+        values = ([raw] + [value for value in existing if _present(value)])[: len(slots)]
+        for index in range(len(values) - 1, -1, -1):
+            bv.store_metadata(slots[index], values[index])
+        for key in slots[len(values) :]:
+            if _present(existing[BACKUP_KEYS.index(key)]):
+                _remove(bv, key)  # its backup moved to a newer slot
     except Exception as exc:
         get_logger(bv).log_error(f"could not back up the stored work list: {exc}")
         return False
     try:
-        kept = [value_digest(raw)] + [value_digest(value) for value in existing[:-1] if _present(value)]
+        kept = [value_digest(value) for value in values]
         info = BackupInfo(kept[0], utc_now(), origin)
         entries = remember_backup(_backup_entries(bv), info, kept)
         bv.store_metadata(BACKUP_INFO_METADATA_KEY, encode_backup_index(entries))
@@ -631,6 +639,23 @@ def _first_report(bv: Any, raw: Any) -> bool:
         return True
 
 
+def _remember_copied(bv: Any, problems: Any, copied: bool) -> None:
+    """Record whether the unreadable values first seen as ``problems`` were copied to a backup."""
+    session = _session_id(bv)
+    with _REPORTED_GUARD:
+        if copied:
+            _UNCOPIED.pop(session, None)
+        else:
+            _bounded_put(_UNCOPIED, session, problems)
+
+
+def _copied(bv: Any, problems: Any) -> bool:
+    """False when no backup copy could be made of the unreadable values ``problems`` in this session."""
+    session = _session_id(bv)
+    with _REPORTED_GUARD:
+        return not (session in _UNCOPIED and _same_value(_UNCOPIED[session], problems))
+
+
 @dataclass(frozen=True)
 class LoadReport:
     """What :func:`load_store` found: ``result`` is None when nothing was stored.
@@ -650,6 +675,7 @@ class LoadReport:
     first: bool = False
     relocated_from: int | None = None
     kept_in_place: bool = False
+    copied: bool = True
 
     @property
     def problem(self) -> str | None:
@@ -660,7 +686,9 @@ class LoadReport:
             count = self.result.skipped
             noun = "item cannot" if count == 1 else "items cannot"
             text = f"{count} stored work {noun} be read and are left out (see the log). "
-            if self.kept_in_place:
+            if self.kept_in_place and not self.copied:
+                text += "They are kept unchanged in the database; no backup copy of them could be made (see the log)."
+            elif self.kept_in_place:
                 text += "They are kept unchanged in the database, and a copy is kept under the metadata key "
                 text += f"'{BACKUP_METADATA_KEY}' (Restore Backup... reads it)."
             else:
@@ -903,18 +931,23 @@ def _load_items(
     noteworthy = bool(unreadable or index_error or assembled.moved_from or layout.legacy is not None)
     first = _first_report(bv, problems) if noteworthy else False
     backed_up = False
+    copied = _copied(bv, problems) if unreadable else True
     if first:
         if unreadable:
+            copied = False
             try:
                 text = backup_document([], unreadable, base)
             except WorkListError as exc:
                 logger.log_error(f"could not back up the stored work items that cannot be read: {exc}")
             else:
                 backed_up = _backup(bv, text, ORIGIN_UNREADABLE)
+                copied = backed_up or _is_backed_up(bv, text)
+            _remember_copied(bv, problems, copied)
             newer = f" ({len(assembled.newer)} written by a newer Work List)" if assembled.newer else ""
+            where = f"copied under the metadata key '{BACKUP_METADATA_KEY}'" if copied else "not copied to a backup"
             logger.log_warn(
                 f"{len(unreadable)} stored work items cannot be read{newer} and are left out; they are kept "
-                f"unchanged in the database and copied under the metadata key '{BACKUP_METADATA_KEY}'."
+                f"unchanged in the database and {where}."
             )
         for message in warnings:
             logger.log_warn(message)
@@ -934,7 +967,12 @@ def _load_items(
     _remember(bv, layout, result, token, base)
     store = WorkListStore(result.items, **store_args)
     report = LoadReport(
-        result=result, backed_up=backed_up, first=first, relocated_from=moved_from, kept_in_place=True
+        result=result,
+        backed_up=backed_up,
+        first=first,
+        relocated_from=moved_from,
+        kept_in_place=True,
+        copied=copied,
     )
     return store, report
 
@@ -954,11 +992,11 @@ def load_store(
     the difference.
     """
     store_args: dict[str, Any] = {"clock": clock, "id_factory": id_factory}
+    token = _query(bv, REVISION_METADATA_KEY)  # before the layout, as in peek: a save in between leaves it stale
     layout = _read_layout(bv)
     if not layout.per_item and layout.legacy is None:
         return WorkListStore(**store_args), LoadReport()
     base = view_base(bv)
-    token = _query(bv, REVISION_METADATA_KEY)
     if layout.per_item:
         return _load_items(bv, layout, base, token, store_args)
     return _load_document(bv, layout, base, token, store_args)
@@ -994,6 +1032,16 @@ def save_store(bv: Any, store: WorkListStore) -> None:
         except ParseError:
             pass  # unreadable: it is kept as a backup below
     plan = plan_save(items, stored, stored_index, base, keep=keep)
+    removed = set(plan.removals)
+    values = {key: value for key, value in layout.values.items() if key not in removed}
+    values.update(plan.writes)
+    if layout.per_item or layout.legacy is None:  # converting an older document is never refused
+        size, before = _stored_size(values.values()), _stored_size(layout.values.values())
+        if size > MAX_INPUT_BYTES and size > before:  # a list that shrinks can always be saved
+            raise AdapterError(
+                f"the work list would take {size} characters, more than can be exported or backed up "
+                f"({MAX_INPUT_BYTES}); nothing was changed"
+            )
     for item_id, text in plan.writes.items():
         bv.store_metadata(ITEM_METADATA_PREFIX + item_id, text)
     if plan.index is not None:
@@ -1017,11 +1065,13 @@ def save_store(bv: Any, store: WorkListStore) -> None:
     if changed or token is None:
         token = new_item_id()
         bv.store_metadata(REVISION_METADATA_KEY, token)
-    removed = set(plan.removals)
-    values = {key: value for key, value in layout.values.items() if key not in removed}
-    values.update(plan.writes)
     now = _Layout(plan.index if plan.index is not None else layout.index, values, legacy)
     _remember(bv, now, LoadResult(items, skipped=len(keep), image_base=base), token, base)
+
+
+def _stored_size(values: Iterable[Any]) -> int:
+    """The characters the stored item values take (at least what a backup of their items takes)."""
+    return sum(len(value) for value in values if isinstance(value, (str, bytes, bytearray)))
 
 
 def revision_token(bv: Any) -> Any:
@@ -1637,6 +1687,8 @@ def _discard_temporary(path: str, directory: str) -> None:
         return
     if not (name.startswith(_TEMPORARY_PREFIX) and name.endswith(_TEMPORARY_SUFFIX)):
         return
+    with contextlib.suppress(OSError):  # copymode may have made it read-only, which Windows cannot delete
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
     with contextlib.suppress(OSError):
         os.unlink(path)
 
