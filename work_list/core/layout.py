@@ -39,6 +39,8 @@ from .store import CURRENT_SCHEMA, FORMAT_NAME, MAX_ITEMS, _dump_document, parse
 __all__ = [
     "INDEX_FORMAT",
     "ITEM_FORMAT",
+    "MAX_INDEX_VALUE_LENGTH",
+    "MAX_ITEM_VALUE_LENGTH",
     "Assembled",
     "SavePlan",
     "StoredItem",
@@ -55,6 +57,23 @@ __all__ = [
 ITEM_FORMAT = "work-list-item"
 INDEX_FORMAT = "work-list-index"
 _MAX_RAW_DEPTH = 16
+
+MAX_ITEM_VALUE_LENGTH = 1 << 20
+"""Longest item value (characters, or bytes for bytes) that is parsed.
+
+The longest valid value is about 225,000 characters: every text field at its limit
+in characters that are escaped to twelve (astral characters as surrogate pairs).
+"""
+
+MAX_INDEX_VALUE_LENGTH = 8 << 20
+"""Longest stored index (characters, or bytes for bytes) that is parsed.
+
+The longest valid index is about 6,700,000 characters: the most items a list holds,
+each with an id of the longest length.
+"""
+
+_BACKUP_PARSE_BUDGET = 8 << 20
+"""Characters of unreadable values a backup parses in total; later values are kept as text."""
 
 
 @dataclass(frozen=True)
@@ -95,9 +114,10 @@ def _schema(raw: Mapping[str, Any], what: str) -> None:
         raise SchemaError(f"unsupported {what} schema {describe(value)}")
 
 
-def _object(raw: Any, what: str, expected_format: str) -> dict[str, Any]:
+def _object(raw: Any, what: str, expected_format: str, max_length: int) -> dict[str, Any]:
     if isinstance(raw, (str, bytes, bytearray)):
-        data = parse_json(decode_text(raw, what=what))
+        # The length is checked before anything is decoded or parsed.
+        data = parse_json(decode_text(raw, max_bytes=max_length, what=what))
     else:
         raise ParseError(f"the {what} is a {type(raw).__name__}, not text")
     if not isinstance(data, dict):
@@ -130,7 +150,7 @@ def decode_item(raw: Any, expected_id: str | None = None) -> StoredItem:
     ``expected_id`` is the id named by the value's key, which the item must have.
     Raises :class:`ParseError` (:class:`NewerSchemaError` for a newer schema).
     """
-    data = _object(raw, "item value", ITEM_FORMAT)
+    data = _object(raw, "item value", ITEM_FORMAT, MAX_ITEM_VALUE_LENGTH)
     try:
         base = validate_address(data.get("image_base"), "image_base")
     except ValidationError as exc:
@@ -167,7 +187,7 @@ def decode_index(raw: Any) -> list[str]:
     Raises :class:`ParseError` when the value is not an index at all
     (:class:`NewerSchemaError` when it was written with a newer schema).
     """
-    data = _object(raw, "item index", INDEX_FORMAT)
+    data = _object(raw, "item index", INDEX_FORMAT, MAX_INDEX_VALUE_LENGTH)
     entries = data.get("ids")
     if not isinstance(entries, list):
         raise ParseError("the item index has no 'ids' list")
@@ -344,14 +364,22 @@ def _plain(value: Any, depth: int = 0) -> Any:
     return describe(value)
 
 
-def _readable_entry(raw: Any) -> Any:
-    """An unreadable item value as it goes into a backup document (its JSON if it parses)."""
-    if isinstance(raw, (str, bytes, bytearray)):
+def _readable_entry(raw: Any, *, parse: bool = True) -> tuple[Any, int]:
+    """An unreadable item value as it goes into a backup document, and the characters parsed.
+
+    Text is kept as its JSON if it parses; text longer than any item value, text that
+    does not parse and text that is not to be parsed (``parse`` false) is kept as it is.
+    """
+    if parse and isinstance(raw, (str, bytes, bytearray)):
         try:
-            return parse_json(decode_text(raw, what="item value"))
+            text = decode_text(raw, max_bytes=MAX_ITEM_VALUE_LENGTH, what="item value")
         except ParseError:
-            return _plain(raw)
-    return _plain(raw)
+            return _plain(raw), 0
+        try:
+            return parse_json(text), len(text)
+        except ParseError:
+            return _plain(raw), len(text)
+    return _plain(raw), 0
 
 
 def backup_document(
@@ -366,12 +394,23 @@ def backup_document(
     that cannot be UTF-8 encoded (an unpaired surrogate taken from an unreadable
     value) is escaped.  Raises :class:`CapacityError` for documents longer than the
     input limit, which :func:`~.store.decode_document` applies to text by characters.
+    Parsed values take far more memory than their text, so at most about
+    :data:`_BACKUP_PARSE_BUDGET` characters of them are parsed; the rest are kept as text.
     """
     entries: list[Any] = [item.to_dict() for item in items]
+    parsed = 0  # characters handed to the JSON parser
+    least = 0  # characters the entries kept as text take in the backup at the least
     for item_id in sorted(unreadable):
-        entry = _readable_entry(unreadable[item_id])
+        entry, size = _readable_entry(unreadable[item_id], parse=parsed < _BACKUP_PARSE_BUDGET)
+        parsed += size
         if isinstance(entry, dict) and isinstance(entry.get("item"), dict):
             entry = entry["item"]  # an item value: keep the item mapping
+        if isinstance(entry, str):
+            least += len(entry) + 2  # written with its quotes, escapes only add to it
+            if least > MAX_INPUT_BYTES:
+                raise CapacityError(
+                    f"the backup would be more than {MAX_INPUT_BYTES} characters long; the limit is {MAX_INPUT_BYTES}"
+                )
         entries.append(entry)
     document: dict[str, Any] = {"format": FORMAT_NAME, "schema": CURRENT_SCHEMA}
     base = validate_address(image_base, "image_base")

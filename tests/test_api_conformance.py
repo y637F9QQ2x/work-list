@@ -334,6 +334,30 @@ def test_registration_uses_real_plugin_command_methods():
         assert _real_parameters("plugin", f"PluginCommand.{method}") == ["name", "description", "action", "is_valid"]
 
 
+@pytest.mark.parametrize("kind", sorted(fake.PluginCommand._IS_VALID))
+def test_fake_calls_is_valid_like_the_real_api(kind):
+    """Each kind of command calls is_valid with the context the real API passes."""
+    from work_list import plugin
+
+    dispatcher = fake.PluginCommand._IS_VALID[kind]
+    register = _definition("plugin", f"PluginCommand.{plugin._REGISTER[kind]}")
+    used = {node.attr for node in ast.walk(register) if isinstance(node, ast.Attribute)}
+    assert dispatcher in used, f"the real {plugin._REGISTER[kind]} does not use {dispatcher}"
+    real = _definition("plugin", f"PluginCommand.{dispatcher}")
+    assert isinstance(real, ast.FunctionDef)
+    fake_dispatch = getattr(fake.PluginCommand, dispatcher)
+    assert [arg.arg for arg in real.args.args] == list(inspect.signature(fake_dispatch).parameters)
+    (call,) = [
+        node
+        for node in ast.walk(real)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "is_valid"
+    ]
+    seen: list[int] = []
+    context = [object()] * (len(real.args.args) - 1)
+    assert fake_dispatch(*context, lambda *args: seen.append(len(args)) or True) is True
+    assert seen == [len(call.args)]
+
+
 def test_choice_labels_are_encoded_with_charmap():
     """Why the plugin makes choice labels Latin-1 safe (or shows its own Unicode dialog)."""
     node = _definition("interaction", "get_choice_input")

@@ -43,7 +43,7 @@ def _fresh_fake_api():
 def _clear_adapter_caches() -> None:
     for name, module in list(sys.modules.items()):
         if name.endswith("work_list.bn_adapter") and module is not None:
-            for cache in ("_LOGGERS", "_SESSION_LOCKS", "_SNAPSHOTS", "_REPORTED", "_PROTECTED", "_DECODED"):
+            for cache in ("_LOGGERS", "_SESSION_LOCKS", "_SNAPSHOTS", "_REPORTED", "_PROTECTED", "_DECODED", "_INDEXES"):
                 getattr(module, cache).clear()
 
 

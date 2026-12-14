@@ -445,6 +445,85 @@ class TestValuesBinaryNinjaCannotConvert:
             adapter._query(object(), adapter.INDEX_METADATA_KEY)
 
 
+class TestHostileValues:
+    """A crafted database must not make every command parse the same bad value again."""
+
+    @staticmethod
+    def _count_decodes(monkeypatch):
+        items: list[str] = []
+        indexes: list[int] = []
+        real_item, real_index = adapter.decode_item, adapter.decode_index
+        monkeypatch.setattr(adapter, "decode_item", lambda raw, item_id=None: items.append(item_id) or real_item(raw, item_id))
+        monkeypatch.setattr(adapter, "decode_index", lambda raw: indexes.append(1) or real_index(raw))
+        return items, indexes
+
+    def test_a_bad_value_is_decoded_once(self, view, monkeypatch):
+        adapter.save_store(view, _store(make_item("a"), make_item("b")))
+        view.store_metadata(ITEM + "evil", json.dumps({"format": "work-list-item", "schema": 2, "item": [[]] * 5000}))
+        items, indexes = self._count_decodes(monkeypatch)
+        store, report = adapter.load_store(view)
+        assert store.ids() == ["a", "b"] and report.result.skipped == 1
+        assert bn.log.find("warn", "stored work item 'evil' skipped: an item must be an object")
+        store.update("a", title="Edited")
+        adapter.save_store(view, store)
+        again, report = adapter.load_store(view)
+        assert again.ids() == ["a", "b"] and report.result.skipped == 1
+        assert [item.id for item in adapter.peek(view).items] == ["a", "b"]
+        adapter._SNAPSHOTS.clear()  # a peek that has to read the values again
+        assert [item.id for item in adapter.peek(view).items] == ["a", "b"]
+        assert items.count("evil") == 1  # never parsed again while it is unchanged
+        assert items.count("a") == 2 and items.count("b") == 1  # "a" changed once
+        assert len(indexes) == 1  # the unchanged index too
+        view.store_metadata(ITEM + "evil", "{also broken")
+        _, report = adapter.load_store(view)
+        assert report.result.skipped == 1 and items.count("evil") == 2  # a new value is decoded
+
+    def test_an_oversized_value_is_never_parsed(self, view, monkeypatch):
+        from work_list.core import layout as layout_module
+
+        adapter.save_store(view, _store(make_item("a")))
+        big = json.dumps({"format": "work-list-item", "schema": 2, "item": {"id": "big", "title": "x" * layout_module.MAX_ITEM_VALUE_LENGTH}})
+        view.store_metadata(ITEM + "big", big)
+        handed: list[int] = []
+        real = layout_module.parse_json
+        monkeypatch.setattr(layout_module, "parse_json", lambda text: handed.append(len(text)) or real(text))
+        store, report = adapter.load_store(view)
+        assert store.ids() == ["a"] and report.result.skipped == 1 and report.backed_up
+        assert bn.log.find("warn", "stored work item 'big' skipped: item value is")
+        assert max(handed, default=0) <= layout_module.MAX_ITEM_VALUE_LENGTH
+        ((_, backup),) = adapter.list_backups(view)
+        assert big in json.loads(backup)["items"]  # kept verbatim in the backup
+
+    def test_newer_values_stay_newer_on_the_cached_path(self, view, monkeypatch):
+        adapter.save_store(view, _store(make_item("a")))
+        view.store_metadata(ITEM + "future", json.dumps({"format": "work-list-item", "schema": 3, "item": {}}))
+        items, _ = self._count_decodes(monkeypatch)
+        layout = adapter._read_layout(view)
+        for _ in range(3):
+            assembled, _, _ = adapter._assembled(view, layout, adapter.view_base(view))
+            assert assembled.newer == ("future",) and "newer than the supported schema" in assembled.unreadable["future"]
+        assert items.count("future") == 1
+
+    def test_a_newer_index_is_refused_on_every_save(self, view, monkeypatch):
+        adapter.save_store(view, _store(make_item("a")))
+        view.store_metadata(adapter.INDEX_METADATA_KEY, json.dumps({"format": "work-list-index", "schema": 3, "ids": ["a"]}))
+        _, indexes = self._count_decodes(monkeypatch)
+        for _ in range(3):
+            with pytest.raises(adapter.AdapterError, match="newer version of Work List"):
+                adapter.save_store(view, _store(make_item("mine")))
+        _, report = adapter.load_store(view)
+        assert report.read_only
+        assert len(indexes) == 1 and ITEM + "mine" not in view.metadata_store
+
+    def test_index_cache_is_bounded(self):
+        newer = json.dumps({"format": "work-list-index", "schema": 3, "ids": []})
+        for _ in range(adapter._CACHE_LIMIT + 5):
+            bv = bn.FakeBinaryView(b"")
+            bv.store_metadata(adapter.INDEX_METADATA_KEY, newer)
+            assert adapter.load_store(bv)[1].read_only
+        assert len(adapter._INDEXES) <= adapter._CACHE_LIMIT
+
+
 class TestDecodeCache:
     def test_cache_is_bounded(self):
         for _ in range(adapter._CACHE_LIMIT + 5):

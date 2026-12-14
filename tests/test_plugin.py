@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import random
 import sys
 import types
 
@@ -1585,6 +1586,41 @@ class TestSidebarRows:
         assert [row.item_id for row in plugin.sidebar_filter(data, "", open_only=False)[0]] == ["a1", "b2"]
         assert plugin.sidebar_filter(data, "status:bogus")[1].startswith("Search: unknown status")
         assert plugin.sidebar_filter(plugin.SidebarData(message="why"), "x") == ([], "why")
+
+    def test_rows_of_kernel_addresses(self, plugin):
+        # Qt keeps item data in a QVariant, whose integers are signed 64-bit: an address of
+        # 2**63 or more (a kernel image) must not reach it as an int.
+        view = bn.FakeBinaryView(b"\x00" * 0x1000, start=0xFFFFFFFF81000000)
+        addresses = {"k0": 0x7FFFFFFFFFFFFFFF, "k1": 0x8000000000000000, "k2": 0xFFFFFFFF81000110, "k3": 0xFFFFFFFFFFFFFFFF}
+        put(view, *[make_item(item_id, f"Kernel {item_id}", addr=addr) for item_id, addr in addresses.items()], make_item("g", "General"))
+        rows, status = plugin.sidebar_rows(view)
+        assert status == "5 of 5 work items shown"
+        assert {row.item_id: row.addr for row in rows} == {**addresses, "g": None}  # the original ints
+        for row in rows:
+            assert all(not isinstance(key, int) or -(1 << 63) <= key < (1 << 63) for key in row.sort_keys), row
+        ordered = sorted(rows, key=lambda row: row.sort_keys[3])
+        assert [row.addr for row in ordered] == [None] + sorted(addresses.values())
+        assert [row.cells[3] for row in ordered][-1] == "0xffffffffffffffff"
+        for row in rows:
+            assert plugin._address_from_qt(plugin._qt_address(row.addr)) == row.addr
+
+    def test_address_keys_sort_in_numeric_order(self, plugin):
+        rng = random.Random(1234)
+        addresses = [0, 1, (1 << 63) - 1, 1 << 63, (1 << 64) - 1]
+        addresses += [rng.getrandbits(64) for _ in range(2000)]
+        addresses += [rng.getrandbits(rng.randint(1, 64)) for _ in range(500)]
+        items = tuple(make_item(f"i{number}", addr=addr) for number, addr in enumerate(addresses)) + (make_item("none"),)
+        rows, _ = plugin.sidebar_filter(plugin.SidebarData(items), "", open_only=False)
+        assert len(rows) == len(addresses) + 1
+        assert all(isinstance(row.sort_keys[3], str) for row in rows)
+        ordered = sorted(rows, key=lambda row: row.sort_keys[3])
+        assert [row.addr for row in ordered] == [None] + sorted(addresses)
+        for addr in addresses + [None]:
+            value = plugin._qt_address(addr)
+            assert value is None or isinstance(value, str)
+            assert plugin._address_from_qt(value) == addr
+        assert plugin._address_from_qt("") is None and plugin._address_from_qt(5) is None
+        assert plugin._address_from_qt("not hex") is None
 
     def test_sidebar_needs_the_ui(self, plugin):
         bn.set_ui_enabled(False)

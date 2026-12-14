@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import stat
 import threading
 
@@ -337,6 +338,180 @@ class TestStorage:
         moved, base = adapter.relocate_incoming(view, LoadResult(items, image_base=0x10000))
         assert base == 0x10000 and (moved[0].addr, moved[0].func_addr) == (0x400110, 0x400100)
         assert adapter.relocate_incoming(view, LoadResult(items)) == (items, None)
+
+
+BAD_DOCUMENTS = ["{definitely not json", json.dumps({"schema": 2, "format": "bad", "items": [0] * 1000})]
+NEWER_INDEX = json.dumps({"format": "work-list-index", "schema": 3, "ids": []})
+
+
+class TestUnreadableListsAreRemembered:
+    """Menu-state checks run on every menu build: a list that cannot be read is not parsed again."""
+
+    @staticmethod
+    def _count(monkeypatch, name):
+        calls: list[int] = []
+        real = getattr(adapter, name)
+        monkeypatch.setattr(adapter, name, lambda *args, **kwargs: calls.append(1) or real(*args, **kwargs))
+        return calls
+
+    @pytest.mark.parametrize("document", BAD_DOCUMENTS, ids=["not json", "bad format"])
+    def test_peek_remembers_an_unreadable_document(self, view, monkeypatch, document):
+        from work_list import plugin
+
+        view.store_metadata(adapter.METADATA_KEY, document)
+        view.store_metadata(adapter.REVISION_METADATA_KEY, "constant")
+        decodes = self._count(monkeypatch, "decode_document")
+        assert adapter.peek(view) is None
+        for _ in range(4):
+            view.metadata_queries.clear()
+            assert adapter.peek(view) is None and plugin._has_items(view) is False
+            assert view.metadata_queries == [adapter.REVISION_METADATA_KEY] * 2  # the token only
+        assert len(decodes) == 1
+        adapter.save_store(view, _store(make_item("a", addr=0x400100)))  # a new token
+        snapshot = adapter.peek(view)
+        assert [item.id for item in snapshot.items] == ["a"] and plugin._has_items(view) is True
+
+    def test_without_a_token_the_stored_text_decides(self, view, monkeypatch):
+        view.store_metadata(adapter.METADATA_KEY, "{broken")
+        decodes = self._count(monkeypatch, "decode_document")
+        for _ in range(5):
+            assert adapter.peek(view) is None
+        assert len(decodes) == 1
+        view.store_metadata(adapter.METADATA_KEY, "{broken differently")
+        assert adapter.peek(view) is None and adapter.peek(view) is None
+        assert len(decodes) == 2
+        view.store_metadata(adapter.METADATA_KEY, encode_document([make_item("b")]))
+        assert [item.id for item in adapter.peek(view).items] == ["b"]
+
+    def test_a_token_written_later_is_used(self, view, monkeypatch):
+        view.store_metadata(adapter.METADATA_KEY, "{broken")
+        decodes = self._count(monkeypatch, "decode_document")
+        assert adapter.peek(view) is None
+        view.store_metadata(adapter.REVISION_METADATA_KEY, "added later")
+        assert adapter.peek(view) is None  # the same text: re-tagged with the token
+        view.metadata_queries.clear()
+        assert adapter.peek(view) is None and view.metadata_queries == [adapter.REVISION_METADATA_KEY]
+        assert len(decodes) == 1
+
+    def test_a_newer_index_is_not_read_again(self, view):
+        for number in range(5000):
+            view.store_metadata(adapter.ITEM_METADATA_PREFIX + f"i{number}", encode_item(make_item(f"i{number}")))
+        view.store_metadata(adapter.INDEX_METADATA_KEY, NEWER_INDEX)
+        view.store_metadata(adapter.REVISION_METADATA_KEY, "written by a newer version")
+        view.metadata_queries.clear()
+        assert adapter.peek(view) is None
+        assert len(view.metadata_queries) > 5000
+        for _ in range(3):
+            view.metadata_queries.clear()
+            assert adapter.peek(view) is None
+            assert view.metadata_queries == [adapter.REVISION_METADATA_KEY]
+
+    def test_a_load_after_a_remembered_failure_still_reports_it(self, view, monkeypatch):
+        view.store_metadata(adapter.METADATA_KEY, "{garbage")
+        view.store_metadata(adapter.REVISION_METADATA_KEY, "t")
+        decodes = self._count(monkeypatch, "decode_document")
+        assert adapter.peek(view) is None
+        store, report = adapter.load_store(view)  # never the remembered failure taken as an empty list
+        assert len(store) == 0 and "invalid JSON" in report.error and report.first and report.backed_up
+        assert report.problem.startswith("The stored work list cannot be read")
+        assert view.metadata_store[adapter.BACKUP_METADATA_KEY] == "{garbage"
+        _, again = adapter.load_store(view)
+        assert again.error == report.error and not again.first and not again.backed_up
+        assert len(decodes) == 1  # neither load parsed it again
+        assert adapter.peek(view) is None
+
+    def test_a_newer_document_stays_protected(self, view, monkeypatch):
+        newer = json.dumps({"format": "work-list", "schema": 3, "items": []})
+        view.store_metadata(adapter.METADATA_KEY, newer)
+        decodes = self._count(monkeypatch, "decode_document")
+        assert adapter.peek(view) is None
+        for _ in range(2):
+            store, report = adapter.load_store(view)
+            assert len(store) == 0 and report.read_only and "newer than the supported schema" in report.error
+        assert view.metadata_store[adapter.BACKUP_METADATA_KEY] == newer
+        with pytest.raises(adapter.AdapterError, match="newer version"):
+            adapter.save_store(view, _store(make_item("mine")))
+        assert view.metadata_store[adapter.METADATA_KEY] == newer and len(decodes) == 1
+
+    def test_remembered_failures_are_bounded(self):
+        for index in range(adapter._CACHE_LIMIT + 5):
+            bv = bn.FakeBinaryView(b"")
+            bv.store_metadata(adapter.METADATA_KEY, f"broken {index}")
+            assert adapter.peek(bv) is None
+        assert len(adapter._SNAPSHOTS) <= adapter._CACHE_LIMIT
+
+    def test_remembered_results_match_a_fresh_read(self):
+        """Seeded walk over valid, unreadable and newer stored lists, with the token rotated on every change."""
+        rng = random.Random(7)
+        view = bn.FakeBinaryView(b"\x00" * 0x100, file=bn.FakeFileMetadata("walk.bndb"), start=0x400000)
+        caches = ("_SNAPSHOTS", "_DECODED", "_INDEXES")
+        bad_documents = BAD_DOCUMENTS + ["[]", json.dumps({"format": "work-list", "schema": 3, "items": []})]
+        bad_items = ["{bad", json.dumps({"format": "work-list-item", "schema": 3, "item": {}})]
+
+        def summary(snapshot):
+            return None if snapshot is None else (snapshot.items, snapshot.result().skipped)
+
+        def fresh():
+            kept = {name: dict(getattr(adapter, name)) for name in caches}
+            for name in caches:
+                getattr(adapter, name).clear()
+            try:
+                return summary(adapter.peek(view))
+            finally:
+                for name in caches:
+                    getattr(adapter, name).clear()
+                    getattr(adapter, name).update(kept[name])
+
+        def drop_items():
+            for key in [key for key in view.metadata_store if key.startswith(adapter.ITEM_METADATA_PREFIX)]:
+                view.remove_metadata(key)
+            view.remove_metadata(adapter.INDEX_METADATA_KEY)
+
+        outcomes = {"none": 0, "list": 0}
+        for step in range(2000):
+            roll = rng.random()
+            changed = True
+            if roll < 0.15:
+                if rng.random() < 0.7:
+                    drop_items()
+                items = [make_item(f"d{number}", addr=0x400000 + rng.randrange(0x100)) for number in range(rng.randint(0, 2))]
+                view.store_metadata(adapter.METADATA_KEY, encode_document(items, image_base=rng.choice([0x400000, 0x10000])))
+            elif roll < 0.3:
+                if rng.random() < 0.7:
+                    drop_items()
+                view.store_metadata(adapter.METADATA_KEY, rng.choice(bad_documents))
+            elif roll < 0.42:
+                try:
+                    adapter.save_store(view, _store(*[make_item(f"s{number}") for number in range(rng.randint(0, 3))]))
+                except adapter.AdapterError:
+                    pass  # a list of a newer version is never replaced
+                changed = False  # a save rotates the token itself
+            elif roll < 0.52:
+                view.store_metadata(adapter.INDEX_METADATA_KEY, rng.choice([NEWER_INDEX, "{bad index", '{"format": "work-list-index", "schema": 2, "ids": ["s1", "s0"]}']))
+            elif roll < 0.62:
+                if rng.random() < 0.5:
+                    view.store_metadata(adapter.ITEM_METADATA_PREFIX + "zz", rng.choice(bad_items))
+                else:
+                    view.remove_metadata(adapter.ITEM_METADATA_PREFIX + "zz")
+            elif roll < 0.67:
+                view.remove_metadata(adapter.METADATA_KEY)
+            elif roll < 0.77:
+                adapter.load_store(view)
+                changed = False
+            elif roll < 0.8:
+                view.rebase_in_place(rng.choice([0x400000, 0x10000]))
+                changed = False
+            else:
+                changed = False  # a repeated check of an unchanged list
+            if changed:
+                if rng.random() < 0.8:
+                    view.store_metadata(adapter.REVISION_METADATA_KEY, f"token {step}")
+                else:
+                    view.remove_metadata(adapter.REVISION_METADATA_KEY)
+            remembered = summary(adapter.peek(view))
+            assert remembered == fresh(), f"step {step}"
+            outcomes["none" if remembered is None else "list"] += 1
+        assert outcomes["none"] > 200 and outcomes["list"] > 200
 
 
 # ---------------------------------------------------------------- locations

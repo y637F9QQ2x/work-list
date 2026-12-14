@@ -1780,7 +1780,8 @@ def restore_backup(bv: Any) -> None:
 
 
 @_guard
-def _has_items(bv: Any) -> bool:
+def _has_items(bv: Any, *args: Any) -> bool:
+    """Any work item; the context of an address command (``addr``) is accepted and ignored."""
     snapshot = adapter.peek(bv)
     return snapshot is not None and len(snapshot) > 0
 
@@ -1895,7 +1896,9 @@ def sidebar_filter(data: SidebarData, query: str = "", open_only: bool = True) -
             item.status.rank,
             -item.priority.rank,
             item.title.casefold(),
-            item.addr if item.addr is not None else -1,
+            # Fixed-width hex sorts in numeric order and, unlike an int of 2**63 or more,
+            # fits in a QVariant; "" puts the items without an address first.
+            f"{item.addr:016x}" if item.addr is not None else "",
             function.casefold(),
             item.owner.casefold(),
             ", ".join(item.labels).casefold(),
@@ -1910,6 +1913,21 @@ def sidebar_filter(data: SidebarData, query: str = "", open_only: bool = True) -
 def sidebar_rows(bv: Any, query: str = "", open_only: bool = True) -> tuple[list[SidebarRow], str]:
     """Rows for the sidebar and a status line (counts, or why nothing is shown)."""
     return sidebar_filter(sidebar_data(bv), query, open_only)
+
+
+def _qt_address(addr: int | None) -> str | None:
+    """An address as Qt item data: hex text, since a QVariant cannot hold an int of 2**63 or more."""
+    return None if addr is None else f"{addr:x}"
+
+
+def _address_from_qt(value: Any) -> int | None:
+    """The address stored by :func:`_qt_address` (None for anything else)."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return int(value, 16)
+    except ValueError:
+        return None
 
 
 def _sidebar_icon(QImage: Any, QPainter: Any, QColor: Any, QPen: Any) -> Any:
@@ -2073,6 +2091,17 @@ def _register_sidebar() -> bool:
                 self._data = None
                 self.status.setText("Open a binary to see its work list.")
                 return
+            try:
+                self._show(force)
+            except Exception as exc:
+                # A Qt slot or createWidget must never raise: show the problem instead.
+                logger = adapter.get_logger(self.bv)
+                logger.log_error(f"the Work List sidebar cannot be shown:\n{traceback.format_exc()}")
+                self.table.setRowCount(0)
+                self._shown = None
+                self.status.setText(f"The work list cannot be shown: {exc}")
+
+        def _show(self, force: bool) -> None:
             data = self._current_data(force)
             rows, status = sidebar_filter(data, self.search.text(), self.open_only.isChecked())
             shown = (tuple((row.item_id, row.addr, row.cells) for row in rows), status)
@@ -2089,7 +2118,7 @@ def _register_sidebar() -> bool:
                     if column == 0:
                         cell.setData(Qt.UserRole, row.item_id)
                     if column == 3:
-                        cell.setData(Qt.UserRole, row.addr)
+                        cell.setData(Qt.UserRole, _qt_address(row.addr))
                     self.table.setItem(index, column, cell)
             if self._sort is not None:
                 self.table.sortItems(*self._sort)
@@ -2114,7 +2143,7 @@ def _register_sidebar() -> bool:
             first, address = self.table.item(row, 0), self.table.item(row, 3)
             if first is None:
                 return None, None
-            return first.data(Qt.UserRole), address.data(Qt.UserRole) if address is not None else None
+            return first.data(Qt.UserRole), _address_from_qt(address.data(Qt.UserRole)) if address is not None else None
 
         def activate(self, row: int) -> None:
             """Double-click: go to the item's address, or edit an item without one."""

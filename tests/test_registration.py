@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import os
 import sys
 import uuid
@@ -199,6 +200,78 @@ def test_registered_commands_work_end_to_end(package_name, view):
     import work_list_api
 
     assert [item.title for item in work_list_api.query(view, "priority:critical")] == ["Investigate"]
+
+
+def _add_items(view, *addresses):
+    add = bn.PluginCommand.find("Work List\\Add Item Here...")
+    for number, addr in enumerate(addresses):
+        bn.queue_answers("get_form_input", {"Title (required)": f"Item {number}"})
+        add["action"](view, addr)
+
+
+def test_every_predicate_takes_the_arguments_binary_ninja_passes(package_name):
+    # _guard turns a TypeError into False, so a predicate with the wrong arity would
+    # silently disable its command: check the signatures behind the guard.
+    _load_root(package_name)
+    checked = []
+    for entry in bn.PluginCommand.registered:
+        if entry["is_valid"] is None:
+            continue
+        predicate = entry["is_valid"].__wrapped__
+        try:
+            inspect.signature(predicate).bind(*ARGS[entry["kind"]])
+        except TypeError as exc:
+            pytest.fail(f"{entry['name']}: {predicate.__name__} cannot take the {entry['kind']} arguments ({exc})")
+        checked.append(entry["name"])
+    assert len(checked) == 19 and "Work List\\Move Item Here..." in checked
+
+
+def test_every_predicate_is_true_on_a_populated_view(package_name, view):
+    _load_root(package_name)
+    _add_items(view, 0x400110, 0x400120)
+    context = {
+        "global": (),
+        "address": (0x400110,),
+        "function": (view.get_function_at(0x400100),),
+        "range": (0x400100, 0x20),
+    }
+    for entry in bn.PluginCommand.registered:
+        if entry["is_valid"] is not None:
+            # Called the way Binary Ninja calls it for the command's kind.
+            assert bn.PluginCommand.is_valid_for(entry["name"], view, *context[entry["kind"]]) is True, entry["name"]
+    assert not bn.log.find("error")
+
+
+def test_move_item_here_is_offered_once_there_are_items(package_name, view):
+    _load_root(package_name)
+    name = "Work List\\Move Item Here..."
+    assert bn.PluginCommand.is_valid_for(name, view, 0x400150) is False  # nothing to move yet
+    _add_items(view, 0x400110, 0x400210)
+    assert bn.PluginCommand.is_valid_for(name, view, 0x400150) is True
+    assert bn.PluginCommand.find(name)["is_valid"](view, 0x400150) is True
+    assert bn.PluginCommand.is_valid_for(name, bn.FakeBinaryView(b""), 0x400150) is False  # an empty view
+
+
+def test_the_fake_calls_predicates_like_binary_ninja():
+    def record(*args):
+        calls.append(args)
+        return True
+
+    bn.PluginCommand.register("g", "d", lambda bv: None, record)
+    bn.PluginCommand.register_for_address("a", "d", lambda bv, addr: None, record)
+    bn.PluginCommand.register_for_range("r", "d", lambda bv, addr, length: None, record)
+    bn.PluginCommand.register_for_function("f", "d", lambda bv, func: None, record)
+    bn.PluginCommand.register_for_address("none", "d", lambda bv, addr: None)
+    bn.PluginCommand.register_for_address("one argument", "d", lambda bv, addr: None, lambda bv: True)
+    calls: list = []
+    assert bn.PluginCommand.is_valid_for("g", "view") is True
+    assert bn.PluginCommand.is_valid_for("a", "view", 1) is True
+    assert bn.PluginCommand.is_valid_for("r", "view", 1, 2) is True
+    assert bn.PluginCommand.is_valid_for("f", "view", "func") is True
+    assert calls == [("view",), ("view", 1), ("view", 1, 2), ("view", "func")]
+    assert bn.PluginCommand.is_valid_for("none", "view", 1) is True
+    assert bn.PluginCommand.is_valid_for("one argument", "view", 1) is False
+    assert bn.log.find("error", "PluginCommand._address_is_valid: TypeError")
 
 
 def test_first_installed_copy_keeps_the_api_name(package_name):

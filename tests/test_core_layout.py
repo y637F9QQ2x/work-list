@@ -20,6 +20,8 @@ from work_list.core.backups import (
 )
 from work_list.core.errors import CapacityError, NewerSchemaError, ParseError, SchemaError, ValidationError
 from work_list.core.layout import (
+    MAX_INDEX_VALUE_LENGTH,
+    MAX_ITEM_VALUE_LENGTH,
     StoredItem,
     assemble,
     backup_document,
@@ -30,7 +32,16 @@ from work_list.core.layout import (
     order_items,
     plan_save,
 )
-from work_list.core.store import decode_document
+from work_list.core.models import (
+    MAX_ADDRESS,
+    MAX_ID_LENGTH,
+    MAX_LABEL_LENGTH,
+    MAX_LABELS,
+    MAX_NOTES_LENGTH,
+    MAX_OWNER_LENGTH,
+    MAX_TITLE_LENGTH,
+)
+from work_list.core.store import MAX_ITEMS, decode_document
 
 SEED = 42
 ITERATIONS = 2000
@@ -147,6 +158,45 @@ class TestIndex:
         monkeypatch.setattr(layout_module, "MAX_ITEMS", 2)
         with pytest.raises(CapacityError):
             encode_index(["a", "b", "c"])
+
+
+class TestValueLimits:
+    """Stored values are refused by length before they are decoded or parsed."""
+
+    def test_oversized_values_are_refused_before_parsing(self, monkeypatch):
+        monkeypatch.setattr(layout_module, "parse_json", lambda text: pytest.fail("an oversized value was parsed"))
+        for size, decode in ((MAX_ITEM_VALUE_LENGTH, decode_item), (MAX_INDEX_VALUE_LENGTH, decode_index)):
+            for raw in (" " * (size + 1), b" " * (size + 1), bytearray(size + 1)):
+                with pytest.raises(ParseError, match="limit"):
+                    decode(raw)
+        with pytest.raises(ParseError, match=f"item value is {MAX_ITEM_VALUE_LENGTH + 1} characters long"):
+            decode_item(" " * (MAX_ITEM_VALUE_LENGTH + 1))
+        with pytest.raises(ParseError, match=f"{MAX_INDEX_VALUE_LENGTH + 1} bytes long; the limit is {MAX_INDEX_VALUE_LENGTH}"):
+            decode_index(b" " * (MAX_INDEX_VALUE_LENGTH + 1))
+
+    def test_the_longest_valid_values_fit(self):
+        astral = "\U0001f4dd"  # twelve characters as an escaped surrogate pair
+        item = make_item(
+            "x" * MAX_ID_LENGTH,
+            astral * MAX_TITLE_LENGTH,
+            addr=MAX_ADDRESS,
+            func_addr=MAX_ADDRESS,
+            status="in_progress",
+            priority="critical",
+            owner=astral * MAX_OWNER_LENGTH,
+            labels=[chr(0x1F300 + number) * MAX_LABEL_LENGTH for number in range(MAX_LABELS)],
+            notes=astral * MAX_NOTES_LENGTH,
+        )
+        assert len(item.labels) == MAX_LABELS
+        text = encode_item(item, MAX_ADDRESS)
+        assert 200_000 < len(text) <= MAX_ITEM_VALUE_LENGTH // 4
+        assert decode_item(text, item.id) == StoredItem(item, MAX_ADDRESS)
+        assert decode_item(text.encode("ascii"), item.id).item == item
+        ids = [f"i{number:0{MAX_ID_LENGTH - 1}d}" for number in range(MAX_ITEMS)]
+        index = encode_index(ids)
+        assert 6_000_000 < len(index) <= MAX_INDEX_VALUE_LENGTH
+        assert decode_index(index) == ids
+        assert decode_item(text.ljust(MAX_ITEM_VALUE_LENGTH), item.id).item == item  # exactly at the limit
 
 
 # ---------------------------------------------------------------- assembly
@@ -351,6 +401,66 @@ class TestBackupDocument:
         assert [item.title for item in result.items] == ["T\xe9st"] and result.skipped == 1
 
 
+class TestBackupParseBudget:
+    """Parsed values take about twenty times their text: a backup parses a bounded amount."""
+
+    @staticmethod
+    def _counting(monkeypatch):
+        handed: list[int] = []
+        real = layout_module.parse_json
+        monkeypatch.setattr(layout_module, "parse_json", lambda text: handed.append(len(text)) or real(text))
+        return handed
+
+    def test_values_past_the_budget_are_kept_as_text(self, monkeypatch):
+        handed = self._counting(monkeypatch)
+        size = MAX_ITEM_VALUE_LENGTH - 16
+        unreadable = {f"v{number:02d}": json.dumps(f"{number:02d}" + "x" * size) for number in range(40)}
+        text = backup_document([make_item("a")], unreadable)
+        budget = layout_module._BACKUP_PARSE_BUDGET
+        assert 0 < sum(handed) <= budget + MAX_ITEM_VALUE_LENGTH
+        parsed = len(handed)
+        assert parsed < len(unreadable)
+        entries = json.loads(text)["items"][1:]
+        assert len(entries) == len(unreadable)
+        for number, (item_id, entry) in enumerate(zip(sorted(unreadable), entries)):
+            if number < parsed:
+                assert entry == json.loads(unreadable[item_id])  # parsed: its JSON
+            else:
+                assert entry == unreadable[item_id]  # kept verbatim as text
+
+    def test_an_oversized_value_goes_in_as_text(self, monkeypatch):
+        handed = self._counting(monkeypatch)
+        big = json.dumps({"format": "work-list-item", "item": {"id": "b", "notes": "n" * MAX_ITEM_VALUE_LENGTH}})
+        text = backup_document([], {"big": big, "small": "[1]"})
+        assert handed == [3]  # only the small value was parsed
+        assert json.loads(text)["items"] == [big, [1]]
+
+    def test_memory_of_parsed_values_is_bounded(self, monkeypatch):
+        import tracemalloc
+
+        monkeypatch.setattr(layout_module, "_BACKUP_PARSE_BUDGET", 64 * 1024)
+        value = "[" + "[]," * (16 * 1024) + "[]]"  # about 48 KiB of text, one list per three characters
+        unreadable = {f"v{number:02d}": value for number in range(40)}
+        tracemalloc.start()
+        try:
+            text = backup_document([], unreadable)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        entries = json.loads(text)["items"]
+        parsed = sum(1 for entry in entries if isinstance(entry, list))
+        assert parsed == 2 and entries[-1] == value  # the rest are kept as text
+        # Parsing all 40 values would hold about 40 x 1 MiB of lists at once.
+        assert peak < 12 * 1024 * 1024
+
+    def test_a_backup_too_large_stops_before_it_is_written(self, monkeypatch):
+        monkeypatch.setattr(layout_module, "MAX_INPUT_BYTES", 10_000)
+        monkeypatch.setattr(layout_module, "_dump_document", lambda *args, **kwargs: pytest.fail("dumped"))
+        unreadable = {f"v{number:02d}": "x" * 3000 for number in range(40)}
+        with pytest.raises(CapacityError, match="the backup would be more than 10000 characters long"):
+            backup_document([], unreadable)
+
+
 class TestBackupIndex:
     def test_digests(self):
         assert value_digest("a") != value_digest(b"a") != value_digest(["a"])
@@ -448,6 +558,72 @@ def test_fuzz_item_values_and_indexes():
             decode_index(text)
         except ParseError:
             pass
+
+
+_FILLERS = [" ", "[", "]", "{", "}", '"', "\\u0041", "\\", "0", "-1", "\U0001f4dd", ",", ":", "null"]
+
+
+def _inflated(rng, text, target_length):
+    """``text`` with one filler repeated at a random place until it is about ``target_length`` long."""
+    filler = rng.choice(_FILLERS)
+    count = max(0, (target_length - len(text)) // len(filler))
+    position = rng.randrange(len(text) + 1)
+    return text[:position] + filler * count + text[position:]
+
+
+def _as_stored(rng, text):
+    roll = rng.random()
+    if roll < 0.2:
+        return text.encode("utf-8")
+    if roll < 0.3:
+        return bytearray(text.encode("utf-8"))
+    return text
+
+
+@pytest.mark.parametrize("which", ["item", "index"])
+def test_fuzz_values_inflated_around_the_limits(monkeypatch, which):
+    """Values inflated just over the limit are refused unparsed; values within it only raise ParseError.
+
+    The limits are lowered so that every mutation is cheap; the real limits are read the
+    same way (see TestValueLimits for values of the real sizes).
+    """
+    rng = random.Random(SEED)
+    if which == "item":
+        text, name, decode = encode_item(make_item("a1", addr=0x400110, labels=["x"]), 0x400000), "MAX_ITEM_VALUE_LENGTH", decode_item
+    else:
+        text, name, decode = encode_index(["a", "b", "c"]), "MAX_INDEX_VALUE_LENGTH", decode_index
+    limit = len(text) + 64
+    monkeypatch.setattr(layout_module, name, limit)
+    real_parse = layout_module.parse_json
+    for _ in range(ITERATIONS):
+        over = rng.random() < 0.5
+        inflated = _inflated(rng, text, limit + rng.randint(1, 8) if over else limit - rng.randint(0, 64))
+        raw = _as_stored(rng, inflated)
+        if len(raw) > limit:
+            monkeypatch.setattr(layout_module, "parse_json", lambda text: pytest.fail("an oversized value was parsed"))
+            with pytest.raises(ParseError, match="limit"):
+                decode(raw)
+            monkeypatch.setattr(layout_module, "parse_json", real_parse)
+            continue
+        try:
+            decode(raw)
+        except ParseError:
+            pass
+
+
+def test_values_inflated_past_the_real_limits():
+    rng = random.Random(SEED)
+    targets = [
+        (encode_item(make_item("a1", addr=0x400110, labels=["x"]), 0x400000), MAX_ITEM_VALUE_LENGTH, decode_item),
+        (encode_index(["a", "b", "c"]), MAX_INDEX_VALUE_LENGTH, decode_index),
+    ]
+    for number in range(24):
+        text, limit, decode = targets[number % 2]
+        raw = _as_stored(rng, _inflated(rng, text, limit + 13))
+        while len(raw) <= limit:
+            raw = raw + raw[:16]
+        with pytest.raises(ParseError, match="limit"):
+            decode(raw)
 
 
 def test_fuzz_backup_index():

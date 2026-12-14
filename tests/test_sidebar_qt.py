@@ -218,6 +218,75 @@ class TestSidebar:
         assert bn.log.find("warn", "could not add the Work List sidebar: no")
 
 
+KERNEL = 0xFFFFFFFF81000000
+
+
+class _Frame:
+    def __init__(self, data):
+        self.data = data
+
+    def getCurrentViewInterface(self):  # noqa: N802
+        return self
+
+    def getData(self):  # noqa: N802
+        return self.data
+
+
+class TestKernelAddresses:
+    """A QVariant holds signed 64-bit integers; kernel addresses are 2**63 and above."""
+
+    @pytest.fixture
+    def kernel_view(self):
+        bv = bn.FakeBinaryView(b"\x00" * 0x1000, start=KERNEL)
+        bv.add_function(KERNEL + 0x100, 0x80, "start_kernel")
+        adapter.save_store(
+            bv,
+            WorkListStore(
+                [
+                    make_item("k1", "Kernel item", addr=KERNEL + 0x110),
+                    make_item("k2", "High half", addr=0x8000000000000000),
+                    make_item("g", "General"),
+                ]
+            ),
+        )
+        return bv
+
+    def test_the_sidebar_shows_sorts_and_navigates(self, ui, kernel_view):
+        assert plugin._register_sidebar() is True
+        widget = ui.Sidebar.types[-1].createWidget(None, kernel_view)
+        try:
+            assert widget.table.rowCount() == 3 and widget.status.text() == "3 of 3 work items shown"
+            widget.sort_by(3)
+            assert [widget._row_item(row)[1] for row in range(3)] == [None, 0x8000000000000000, KERNEL + 0x110]
+            widget.sort_by(3)  # again: reversed
+            assert [widget._row_item(row)[1] for row in range(3)] == [KERNEL + 0x110, 0x8000000000000000, None]
+            row = next(row for row in range(3) if widget._row_item(row)[0] == "k1")
+            widget.activate(row)
+            assert kernel_view.navigations[-1][1] == KERNEL + 0x110
+            assert "Go to Address" in [action.text() for action in widget.build_menu(row).actions()]
+        finally:
+            widget.timer.stop()
+
+    def test_switching_to_a_kernel_view(self, widget, kernel_view):
+        widget.notifyViewChanged(_Frame(kernel_view))
+        assert widget.bv is kernel_view and widget.table.rowCount() == 3
+        assert sorted(widget._row_item(row)[1] or 0 for row in range(3)) == [0, 0x8000000000000000, KERNEL + 0x110]
+
+    def test_a_failing_refresh_is_shown_not_raised(self, ui, view, monkeypatch):
+        real = plugin.sidebar_filter
+        monkeypatch.setattr(plugin, "sidebar_filter", lambda *args: (_ for _ in ()).throw(RuntimeError("boom")))
+        assert plugin._register_sidebar() is True
+        widget = ui.Sidebar.types[-1].createWidget(None, view)  # does not raise
+        try:
+            assert widget.table.rowCount() == 0 and widget.status.text() == "The work list cannot be shown: boom"
+            assert bn.log.find("error", "the Work List sidebar cannot be shown")
+            monkeypatch.setattr(plugin, "sidebar_filter", real)
+            widget.refresh(force=True)
+            assert widget.status.text() == "0 of 0 work items shown"
+        finally:
+            widget.timer.stop()
+
+
 class TestRefreshKeepsThePlace:
     """Working through a long list: a refresh must not jump back to the top."""
 

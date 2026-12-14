@@ -160,7 +160,8 @@ _REPORTED: dict[int, Any] = {}
 _REPORTED_GUARD = threading.Lock()
 _PROTECTED: dict[int, Any] = {}
 _PROTECTED_GUARD = threading.Lock()
-_DECODED: dict[int, dict[str, tuple[Any, StoredItem]]] = {}
+_DECODED: dict[int, dict[str, tuple[Any, StoredItem | _Failure]]] = {}
+_INDEXES: dict[int, tuple[Any, list[str] | _Failure]] = {}
 _DECODED_GUARD = threading.Lock()
 
 
@@ -323,6 +324,24 @@ def _same_value(first: Any, second: Any) -> bool:
     return type(first) is type(second) and first == second
 
 
+class _Failure:
+    """A decode that raised :class:`ParseError`, remembered so the same value is not parsed again.
+
+    Only the class and the arguments of the error are kept: the error's traceback would
+    keep the frames of the failed parse (and what they had decoded) alive.
+    :meth:`error` makes a new error of the same class to raise.
+    """
+
+    __slots__ = ("kind", "args")
+
+    def __init__(self, exc: ParseError) -> None:
+        self.kind = type(exc)
+        self.args = exc.args
+
+    def error(self) -> ParseError:
+        return self.kind(*self.args)
+
+
 @dataclass(frozen=True)
 class _Layout:
     """The stored values of one list: index, item values by id and the old single document."""
@@ -416,22 +435,59 @@ def _read_layout(bv: Any) -> _Layout:
     return _Layout(index, _item_values(bv, index), _query(bv, METADATA_KEY))
 
 
-def _decoder(bv: Any) -> tuple[Callable[[str, Any], StoredItem], dict[str, tuple[Any, StoredItem]]]:
-    """A decoder of item values that reuses the decodes of unchanged values (per session)."""
+def _decoder(
+    bv: Any,
+) -> tuple[Callable[[str, Any], StoredItem], dict[str, tuple[Any, StoredItem | _Failure]]]:
+    """A decoder of item values that reuses the outcome for unchanged values (per session).
+
+    Values that cannot be decoded are remembered too: the same error is raised again
+    without parsing the value again.
+    """
     with _DECODED_GUARD:
         previous = _DECODED.get(_session_id(bv), {})
-    fresh: dict[str, tuple[Any, StoredItem]] = {}
+    fresh: dict[str, tuple[Any, StoredItem | _Failure]] = {}
 
     def decode(item_id: str, raw: Any) -> StoredItem:
         cached = previous.get(item_id)
+        outcome: StoredItem | _Failure
         if cached is not None and _same_value(cached[0], raw):
             fresh[item_id] = cached
-            return cached[1]
-        entry = decode_item(raw, item_id)
-        fresh[item_id] = (raw, entry)
-        return entry
+            outcome = cached[1]
+        else:
+            try:
+                outcome = decode_item(raw, item_id)
+            except ParseError as exc:
+                outcome = _Failure(exc)
+            fresh[item_id] = (raw, outcome)
+        if isinstance(outcome, _Failure):
+            raise outcome.error()
+        return outcome
 
     return decode, fresh
+
+
+def _index_ids(bv: Any, raw: Any) -> list[str]:
+    """:func:`decode_index` of a stored index, reusing the outcome for an unchanged value (per session).
+
+    An index that cannot be read is remembered too, so it is not parsed again by every
+    load and save while it is unchanged.
+    """
+    session = _session_id(bv)
+    with _DECODED_GUARD:
+        cached = _INDEXES.get(session)
+    outcome: list[str] | _Failure
+    if cached is not None and _same_value(cached[0], raw):
+        outcome = cached[1]
+    else:
+        try:
+            outcome = decode_index(raw)
+        except ParseError as exc:
+            outcome = _Failure(exc)
+        with _DECODED_GUARD:
+            _bounded_put(_INDEXES, session, (raw, outcome))
+    if isinstance(outcome, _Failure):
+        raise outcome.error()
+    return list(outcome)
 
 
 def _assembled(bv: Any, layout: _Layout, base: int | None) -> tuple[Assembled, list[str] | None, str | None]:
@@ -443,7 +499,7 @@ def _assembled(bv: Any, layout: _Layout, base: int | None) -> tuple[Assembled, l
     index_error: str | None = None
     if layout.index is not None:
         try:
-            index_ids = decode_index(layout.index)
+            index_ids = _index_ids(bv, layout.index)
         except NewerSchemaError:
             raise
         except ParseError as exc:
@@ -643,13 +699,17 @@ class Snapshot:
 
     Work items are immutable, so the cached decode can be reused as long as the
     stored values, the revision token and the image base are the same; callers get
-    copies of the lists.
+    copies of the lists.  An ``unusable`` snapshot remembers that the stored values
+    cannot be read (``failure`` says why), so they are not parsed again while they
+    are unchanged; it has no items and is never handed out.
     """
 
     __slots__ = (
         "raw",
         "token",
         "base",
+        "unusable",
+        "failure",
         "items",
         "_warnings",
         "_schema",
@@ -659,10 +719,20 @@ class Snapshot:
         "_functions",
     )
 
-    def __init__(self, raw: Any, result: LoadResult, token: Any = None, base: int | None = None) -> None:
+    def __init__(
+        self,
+        raw: Any,
+        result: LoadResult,
+        token: Any = None,
+        base: int | None = None,
+        *,
+        failure: _Failure | None = None,
+    ) -> None:
         self.raw = raw
         self.token = token
         self.base = base
+        self.unusable = failure is not None
+        self.failure = failure
         self.items: tuple[WorkItem, ...] = tuple(result.items)
         self._warnings = tuple(result.warnings)
         self._schema = result.schema
@@ -709,17 +779,34 @@ def _bisect(values: list[int], target: int) -> int:
     return low
 
 
-def _remember(bv: Any, raw: Any, result: LoadResult, token: Any, base: int | None) -> Snapshot:
-    snapshot = Snapshot(raw, result, token, base)
+def _remember(
+    bv: Any, raw: Any, result: LoadResult, token: Any, base: int | None, *, failure: _Failure | None = None
+) -> Snapshot:
+    snapshot = Snapshot(raw, result, token, base, failure=failure)
     with _SNAPSHOTS_GUARD:
         _bounded_put(_SNAPSHOTS, _session_id(bv), snapshot)
     return snapshot
 
 
+def _remember_failure(bv: Any, raw: Any, token: Any, base: int | None, failure: _Failure) -> None:
+    """Remember that ``raw`` cannot be read (an unusable snapshot, see :class:`Snapshot`)."""
+    _remember(bv, raw, LoadResult([]), token, base, failure=failure)
+
+
 def _cached(bv: Any, raw: Any, base: int | None) -> Snapshot | None:
+    """The remembered decode of ``raw`` at ``base`` (never an unusable snapshot)."""
     with _SNAPSHOTS_GUARD:
         cached = _SNAPSHOTS.get(_session_id(bv))
-    if cached is not None and cached.base == base and _same_value(cached.raw, raw):
+    if cached is not None and not cached.unusable and cached.base == base and _same_value(cached.raw, raw):
+        return cached
+    return None
+
+
+def _unusable(bv: Any, raw: Any, base: int | None) -> Snapshot | None:
+    """The remembered failure to read ``raw`` at ``base``, or None."""
+    with _SNAPSHOTS_GUARD:
+        cached = _SNAPSHOTS.get(_session_id(bv))
+    if cached is not None and cached.unusable and cached.base == base and _same_value(cached.raw, raw):
         return cached
     return None
 
@@ -748,15 +835,20 @@ def _load_document(
     raw = layout.legacy
     logger = get_logger(bv)
     cached = _cached(bv, layout, base)
+    failed = _unusable(bv, layout, base) if cached is None else None
     moved_from = None
     try:
         if cached is not None:
             result = cached.result()
+        elif failed is not None and failed.failure is not None:
+            raise failed.failure.error()  # the same stored text: the same error, without parsing it again
         else:
             result, moved_from = _relocated(_decode_stored(raw), base)
     except NewerSchemaError as exc:
+        _remember_failure(bv, layout, token, base, _Failure(exc))
         return WorkListStore(**store_args), _newer_report(bv, raw, exc, backup=True)
     except ParseError as exc:
+        _remember_failure(bv, layout, token, base, _Failure(exc))
         first = _first_report(bv, raw)
         backed_up = _backup(bv, raw, ORIGIN_UNREADABLE) if first else False
         if first:
@@ -941,7 +1033,8 @@ def peek(bv: Any) -> Snapshot | None:
     """Cached snapshot of the stored list, or None if there is none or it is unreadable.
 
     While the revision token is unchanged the stored values are not read at all,
-    which keeps menu-state checks cheap for large lists.
+    which keeps menu-state checks cheap for large lists.  Stored values that cannot
+    be read are remembered as well, so the checks do not parse them again either.
     """
     token = _query(bv, REVISION_METADATA_KEY)
     base = view_base(bv)
@@ -949,9 +1042,14 @@ def peek(bv: Any) -> Snapshot | None:
         with _SNAPSHOTS_GUARD:
             cached = _SNAPSHOTS.get(_session_id(bv))
         if cached is not None and cached.base == base and _same_value(cached.token, token):
-            return cached
+            return None if cached.unusable else cached
     layout = _read_layout(bv)
     if not layout.per_item and layout.legacy is None:
+        return None
+    failed = _unusable(bv, layout, base)
+    if failed is not None and failed.failure is not None:
+        if not _same_value(failed.token, token):
+            _remember_failure(bv, layout, token, base, failed.failure)  # the next check takes the token path
         return None
     cached = _cached(bv, layout, base)
     if cached is not None:
@@ -964,7 +1062,8 @@ def peek(bv: Any) -> Snapshot | None:
             result = LoadResult(assembled.items, skipped=len(assembled.unreadable), image_base=base)
         else:
             result, _ = _relocated(_decode_stored(layout.legacy), base)
-    except ParseError:
+    except ParseError as exc:
+        _remember_failure(bv, layout, token, base, _Failure(exc))
         return None
     return _remember(bv, layout, result, token, base)
 

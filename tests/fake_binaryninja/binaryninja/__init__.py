@@ -231,6 +231,67 @@ class PluginCommand:
     def register_for_function(cls, name: str, description: str, action: Any, is_valid: Any = None) -> None:
         cls._record("function", name, description, action, is_valid)
 
+    # How the real API calls ``is_valid`` (binaryninja/plugin.py): a missing predicate is
+    # True, a raising one is logged and False, and each kind passes its own context.
+
+    @staticmethod
+    def _default_is_valid(view: Any, is_valid: Any) -> bool:
+        try:
+            if is_valid is None:
+                return True
+            return is_valid(view)
+        except Exception as exc:
+            log_error(f"Unhandled Python exception in PluginCommand._default_is_valid: {exc!r}")
+            return False
+
+    @staticmethod
+    def _address_is_valid(view: Any, addr: Any, is_valid: Any) -> bool:
+        try:
+            if is_valid is None:
+                return True
+            return is_valid(view, addr)
+        except Exception as exc:
+            log_error(f"Unhandled Python exception in PluginCommand._address_is_valid: {exc!r}")
+            return False
+
+    @staticmethod
+    def _range_is_valid(view: Any, addr: Any, length: Any, is_valid: Any) -> bool:
+        try:
+            if is_valid is None:
+                return True
+            return is_valid(view, addr, length)
+        except Exception as exc:
+            log_error(f"Unhandled Python exception in PluginCommand._range_is_valid: {exc!r}")
+            return False
+
+    @staticmethod
+    def _function_is_valid(view: Any, func: Any, is_valid: Any) -> bool:
+        try:
+            if is_valid is None:
+                return True
+            return is_valid(view, func)
+        except Exception as exc:
+            log_error(f"Unhandled Python exception in PluginCommand._function_is_valid: {exc!r}")
+            return False
+
+    _IS_VALID = {
+        "global": "_default_is_valid",
+        "address": "_address_is_valid",
+        "range": "_range_is_valid",
+        "function": "_function_is_valid",
+    }
+
+    @classmethod
+    def is_valid_for(cls, name: str, view: Any, *context: Any) -> bool:
+        """Test hook: evaluate a registered command's ``is_valid`` as Binary Ninja does.
+
+        ``context`` is what the kind adds after the view: nothing for a global command,
+        ``addr`` for an address command, ``addr, length`` for a range and ``func`` for a
+        function command.
+        """
+        entry = cls.find(name)
+        return getattr(cls, cls._IS_VALID[entry["kind"]])(view, *context, entry["is_valid"])
+
     @classmethod
     def names(cls) -> list[str]:
         return [entry["name"] for entry in cls.registered]
