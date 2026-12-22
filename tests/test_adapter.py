@@ -568,6 +568,30 @@ class TestLocations:
         monkeypatch.setattr(view, "get_function_at", broken)
         assert adapter.function_names(view, [0x400100, 0x400200]) == {0x400200: "helper"}
 
+    def test_name_lookups_poll_and_may_be_stopped(self, view, monkeypatch):
+        monkeypatch.setattr(adapter, "POLL_INTERVAL", 2)
+        items = [make_item(f"i{n}", addr=0x400110 + n) for n in range(5)]
+        calls = []
+        resolved = adapter.resolve_functions(view, items, poll=lambda: calls.append("r"))
+        names = adapter.function_names(view, [0x400100, 0x400200, 0x400220], poll=lambda: calls.append("f"))
+        places = adapter.address_names(view, items, names, resolved, poll=lambda: calls.append("a"))
+        assert calls == ["r"] * 3 + ["f"] * 2 + ["a"] * 3  # steps 0, 2 and 4 (0 and 2 of three addresses)
+        # The results do not depend on the poll.
+        assert resolved == adapter.resolve_functions(view, items)
+        assert names == adapter.function_names(view, [0x400100, 0x400200, 0x400220])
+        assert places == adapter.address_names(view, items, names, resolved)
+
+        def stop():
+            raise adapter.SyncCancelled("cancelled")
+
+        for lookup in (
+            lambda: adapter.resolve_functions(view, items, poll=stop),
+            lambda: adapter.function_names(view, [0x400100], poll=stop),
+            lambda: adapter.address_names(view, items, names, resolved, poll=stop),
+        ):
+            with pytest.raises(adapter.SyncCancelled):
+                lookup()
+
     def test_module_name(self, view):
         assert adapter.module_name(view) == "sample.exe"
         bv = bn.FakeBinaryView(b"", file=bn.FakeFileMetadata("/tmp/other.bndb", ""))

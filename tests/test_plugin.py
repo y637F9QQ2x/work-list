@@ -949,6 +949,27 @@ class TestBackgroundCommands:
         plugin.sync_tags_command(view)
         assert not adapter.session_lock(view).locked()
 
+    def test_a_task_that_cannot_start_is_finished(self, plugin, view, monkeypatch):
+        created = []
+        real_init = plugin._SyncTagsTask.__init__
+
+        def init(self, *args, **kwargs):
+            real_init(self, *args, **kwargs)
+            created.append(self)
+
+        monkeypatch.setattr(plugin._SyncTagsTask, "__init__", init)
+        monkeypatch.setattr(plugin._SyncTagsTask, "start", lambda self: (_ for _ in ()).throw(RuntimeError("no threads")))
+        plugin.sync_tags_command(view)
+        (task,) = created
+        assert task.finished  # not left in the task list
+        assert "failed unexpectedly: no threads" in last_box()["text"]
+        assert not adapter.session_lock(view).locked()
+        # A finish that fails as well does not hide the start error.
+        monkeypatch.setattr(plugin._SyncTagsTask, "finish", lambda self: (_ for _ in ()).throw(RuntimeError("gone")))
+        plugin.sync_tags_command(view)
+        assert "failed unexpectedly: no threads" in last_box()["text"] and "gone" not in last_box()["text"]
+        assert not adapter.session_lock(view).locked()
+
     @pytest.mark.parametrize("fmt", ["csv", "json", "markdown"])
     def test_export(self, plugin, view, tmp_path, fmt):
         items = [make_item("a1", "=1+1", addr=0x400110, func_addr=0x400100), make_item("b2", "Second")]
@@ -1012,6 +1033,38 @@ class TestBackgroundCommands:
         plugin.EXPORT_COMMANDS["markdown"](view)
         phases = [text.split("(")[-1] for text in bn.BackgroundTaskThread.started[-1].progress_history[1:]]
         assert phases == ["loading)", "looking up functions)", "encoding)", "writing)"]
+
+    @pytest.mark.parametrize("stage", ["functions", "symbols", "encoding"])
+    def test_markdown_export_can_be_cancelled_while_it_works(self, plugin, view, tmp_path, monkeypatch, stage):
+        # Items in main (function lookups) and outside every function (symbol lookups).
+        put(view, *[make_item(f"i{n:03d}", "T", addr=0x400110 if n % 2 else 0x400900 + n) for n in range(300)])
+        calls = []
+
+        def cancel_after(count):
+            calls.append(None)
+            if len(calls) == count:
+                bn.BackgroundTaskThread.started[-1].cancel()
+
+        if stage == "functions":
+            real_start = adapter.function_start
+            monkeypatch.setattr(adapter, "function_start", lambda bv, addr: cancel_after(10) or real_start(bv, addr))
+        elif stage == "symbols":
+            real_symbol = view.get_symbol_at
+            monkeypatch.setattr(view, "get_symbol_at", lambda addr: cancel_after(10) or real_symbol(addr))
+        else:
+            real_markdown = plugin.to_markdown
+
+            def markdown(*args, **kwargs):
+                cancel_after(1)
+                return real_markdown(*args, **kwargs)
+
+            monkeypatch.setattr(plugin, "to_markdown", markdown)
+        bn.queue_answers("get_save_filename_input", str(tmp_path / "out.md"))
+        plugin.EXPORT_COMMANDS["markdown"](view)
+        assert bn.log.find("info", "Export Markdown cancelled") and not bn.message_boxes
+        assert list(tmp_path.iterdir()) == []  # nothing written
+        assert len(calls) <= 10 + adapter.POLL_INTERVAL  # stopped soon after the cancellation, not after 300 lookups
+        assert not adapter.session_lock(view).locked()
 
     def test_an_export_too_large_to_remember_is_still_written(self, plugin, view, tmp_path, monkeypatch):
         put(view, make_item("a1", "A"))

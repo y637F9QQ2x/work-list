@@ -121,6 +121,20 @@ class TestCollaboration:
         view.store_metadata(adapter.INDEX_METADATA_KEY, encode_index(["a", "missing"]))
         assert _ids(view) == ["a"]
 
+    def test_dropped_index_entries_are_logged_once_per_value(self, view):
+        adapter.save_store(view, _store(make_item("a"), make_item("b")))
+        assert not bn.log.find("warn", "item index")  # a clean index says nothing
+        bad = json.dumps({"format": "work-list-index", "schema": 2, "ids": ["b", "b", "bad id", 5, "a"]})
+        view.store_metadata(adapter.INDEX_METADATA_KEY, bad)
+        assert _ids(view) == ["b", "a"]  # the items are all kept, in the order the index gives
+        (warning,) = bn.log.find("warn", "item index")
+        assert "has 3 entries that cannot be used" in warning and "no item is lost" in warning
+        assert _ids(view) == ["b", "a"]
+        assert len(bn.log.find("warn", "item index")) == 1  # the unchanged value is not reported again
+        view.store_metadata(adapter.INDEX_METADATA_KEY, json.dumps({"format": "work-list-index", "schema": 2, "ids": ["a", "a", "b"]}))
+        assert _ids(view) == ["a", "b"]
+        assert "has 1 entry that cannot be used" in bn.log.find("warn", "item index")[-1]
+
 
 class TestKeyListing:
     """Loads and saves list the metadata keys without converting the other values."""

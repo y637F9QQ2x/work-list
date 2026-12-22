@@ -101,6 +101,30 @@ class TestApi:
         with pytest.raises(ValidationError):
             api.query(view, "status:bogus")
 
+    def test_query_looks_up_function_names_only_where_needed(self, view, monkeypatch):
+        items = [make_item(f"d{n}", f"Done {n}", addr=0x400110, status="done") for n in range(30)]
+        items += [make_item("o1", "Open one", addr=0x400110), make_item("o2", "Open two", addr=0x400210)]
+        adapter.save_store(view, WorkListStore(items))
+        looked_up: list[list[str]] = []
+        real = adapter.resolve_functions
+
+        def counting(bv, wanted, **kwargs):
+            looked_up.append(sorted(item.id for item in wanted))
+            return real(bv, wanted, **kwargs)
+
+        monkeypatch.setattr(adapter, "resolve_functions", counting)
+
+        def query(text):
+            looked_up.clear()
+            return sorted(item.id for item in api.query(view, text))
+
+        assert query("status:open") == ["o1", "o2"] and looked_up == []  # no name needed: none looked up
+        assert query("") == sorted(item.id for item in items) and looked_up == []
+        assert query("status:open fn:main") == ["o1"] and looked_up == [["o1", "o2"]]
+        assert query("status:open help") == ["o2"] and looked_up == [["o1", "o2"]]
+        assert query("fn:main") == sorted(["o1"] + [f"d{n}" for n in range(30)])
+        assert len(looked_up[0]) == len(items)  # nothing else narrows the query: every item is looked up
+
     def test_sync_tags(self, view):
         adapter.save_store(view, WorkListStore([make_item("a", addr=0x400110)]))
         assert api.sync_tags(view).added == 1

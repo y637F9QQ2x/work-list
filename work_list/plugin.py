@@ -466,11 +466,18 @@ def _start_pending_tag_check(bv: Any) -> None:
         adapter.get_logger(bv).log_error(f"could not start the tag check:\n{traceback.format_exc()}")
 
 
-def _function_lookup(bv: Any, items: Sequence[WorkItem]) -> tuple[dict[int, str], dict[str, int]]:
-    """``(function names by start, function start by item id for items without one)``."""
-    resolved = adapter.resolve_functions(bv, items)
+def _function_lookup(
+    bv: Any, items: Sequence[WorkItem], poll: Callable[[], None] | None = None
+) -> tuple[dict[int, str], dict[str, int]]:
+    """``(function names by start, function start by item id for items without one)``.
+
+    ``poll`` is called now and then during the lookups and may raise to stop them
+    (a cancelled background task).
+    """
+    extra: dict[str, Any] = {} if poll is None else {"poll": poll}
+    resolved = adapter.resolve_functions(bv, items, **extra)
     starts = [item.func_addr for item in items] + list(resolved.values())
-    return adapter.function_names(bv, starts), resolved
+    return adapter.function_names(bv, starts, **extra), resolved
 
 
 def _function_namer(bv: Any, items: Sequence[WorkItem]) -> Callable[[WorkItem], str]:
@@ -1040,18 +1047,25 @@ def _without_names(criteria: Filter) -> Filter:
     return cheap
 
 
+def _matching(bv: Any, store: WorkListStore, criteria: Filter) -> list[WorkItem]:
+    """The items of ``store`` meeting ``criteria``, in stored order.
+
+    Function names are looked up only when a criterion needs them (``fn:`` or words),
+    and then only for the items the other criteria let through.
+    """
+    if criteria.function is None and criteria.search_text is None:
+        return store.filter(criteria)  # no function names needed
+    candidates = store.filter(_without_names(criteria))
+    return criteria.apply(candidates, _function_namer(bv, candidates))
+
+
 def _run_query(bv: Any, query: str) -> None:
     try:
         criteria = parse_query(query)
     except ValidationError as exc:
         raise WorkListError(f"{exc} (see README: Search syntax)") from None
     store, report = _load_reported(bv)
-    if criteria.function is None and criteria.search_text is None:
-        found = store.filter(criteria)  # no function names needed
-    else:
-        # Function names are looked up only for the items the other criteria let through.
-        candidates = store.filter(_without_names(criteria))
-        found = criteria.apply(candidates, _function_namer(bv, candidates))
+    found = _matching(bv, store, criteria)
     _report(
         bv,
         f"Work Items Matching '{query}'",
@@ -1196,7 +1210,11 @@ class _LockedTask(bn.BackgroundTaskThread):
 
 
 def _hand_over(lock: threading.Lock, task_factory: Callable[[threading.Lock], _LockedTask]) -> None:
-    """Start a task that takes over the held session ``lock`` (released here if it cannot start)."""
+    """Start a task that takes over the held session ``lock`` (released here if it cannot start).
+
+    A task that was created but cannot start is also finished, so it does not stay
+    in Binary Ninja's list of running tasks.
+    """
     task: _LockedTask | None = None
     try:
         task = task_factory(lock)
@@ -1206,6 +1224,8 @@ def _hand_over(lock: threading.Lock, task_factory: Callable[[threading.Lock], _L
             lock.release()
         else:
             task.release_lock()
+            with contextlib.suppress(Exception):
+                task.finish()
         raise
 
 
@@ -1300,8 +1320,9 @@ class _ExportTask(_LockedTask):
         else:
             ordered = REPORT_ORDER.apply(items)
             self.show("looking up functions")
-            names, resolved = _function_lookup(self.bv, ordered)
-            places = adapter.address_names(self.bv, ordered, names, resolved)
+            # The lookups and the encoding poll for a cancellation: up to MAX_ITEMS items.
+            names, resolved = _function_lookup(self.bv, ordered, poll=self.check_cancelled)
+            places = adapter.address_names(self.bv, ordered, names, resolved, poll=self.check_cancelled)
             self.check_cancelled()
             self.show("encoding")
             text = to_markdown(
@@ -1310,6 +1331,7 @@ class _ExportTask(_LockedTask):
                 function_names=names,
                 resolved_functions=resolved,
                 address_names=places,
+                poll=self.check_cancelled,
             )
         self.phase("writing")  # the last moment to cancel: nothing is written before it
         adapter.write_text_file(self.path, text, bom=self.fmt.name == "csv")

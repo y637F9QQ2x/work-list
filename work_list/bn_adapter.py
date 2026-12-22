@@ -473,7 +473,9 @@ def _index_ids(bv: Any, raw: Any) -> list[str]:
     """:func:`decode_index` of a stored index, reusing the outcome for an unchanged value (per session).
 
     An index that cannot be read is remembered too, so it is not parsed again by every
-    load and save while it is unchanged.
+    load and save while it is unchanged.  Entries the index drops (invalid, repeated or
+    past the item limit) are logged as a warning when the value is decoded, not again
+    while it is unchanged; they only order the items, so no item is lost.
     """
     session = _session_id(bv)
     with _DECODED_GUARD:
@@ -486,6 +488,14 @@ def _index_ids(bv: Any, raw: Any) -> list[str]:
             outcome = decode_index(raw)
         except ParseError as exc:
             outcome = _Failure(exc)
+        else:
+            dropped = getattr(outcome, "dropped", 0)
+            if dropped:
+                entries = "entry" if dropped == 1 else "entries"
+                get_logger(bv).log_warn(
+                    f"the stored item index has {dropped} {entries} that cannot be used (invalid, repeated or "
+                    f"past {MAX_ITEMS} ids) and are ignored; the index only orders the items, so no item is lost"
+                )
         with _DECODED_GUARD:
             _bounded_put(_INDEXES, session, (raw, outcome))
     if isinstance(outcome, _Failure):
@@ -1338,11 +1348,28 @@ def function_ranges(func: Any) -> list[tuple[int, int]]:
     return result
 
 
-def function_names(bv: Any, addresses: Iterable[int | None]) -> dict[int, str]:
-    """Names of the functions starting at ``addresses``."""
+POLL_INTERVAL = 64
+"""Lookups between two calls of the ``poll`` callback of the name lookups below."""
+
+
+def _poll_every(poll: Callable[[], None] | None, count: int) -> None:
+    """Call ``poll`` (which may raise to stop the work) once every :data:`POLL_INTERVAL` steps."""
+    if poll is not None and count % POLL_INTERVAL == 0:
+        poll()
+
+
+def function_names(
+    bv: Any, addresses: Iterable[int | None], *, poll: Callable[[], None] | None = None
+) -> dict[int, str]:
+    """Names of the functions starting at ``addresses``.
+
+    ``poll`` is called every :data:`POLL_INTERVAL` lookups; it may raise (for example
+    when the user cancelled the task) to stop the lookups.
+    """
     wanted = sorted({addr for addr in addresses if isinstance(addr, int)})[:MAX_NAME_LOOKUPS]
     names: dict[int, str] = {}
-    for addr in wanted:
+    for count, addr in enumerate(wanted):
+        _poll_every(poll, count)
         try:
             func = bv.get_function_at(addr)
             name = getattr(func, "name", None) if func is not None else None
@@ -1353,10 +1380,16 @@ def function_names(bv: Any, addresses: Iterable[int | None]) -> dict[int, str]:
     return names
 
 
-def resolve_functions(bv: Any, items: Iterable[WorkItem]) -> dict[str, int]:
-    """Function starts of the items that have an address but no function address."""
+def resolve_functions(
+    bv: Any, items: Iterable[WorkItem], *, poll: Callable[[], None] | None = None
+) -> dict[str, int]:
+    """Function starts of the items that have an address but no function address.
+
+    ``poll`` works as in :func:`function_names`.
+    """
     result: dict[str, int] = {}
-    for item in items:
+    for count, item in enumerate(items):
+        _poll_every(poll, count)
         if item.func_addr is None and item.addr is not None and len(result) < MAX_NAME_LOOKUPS:
             start = function_start(bv, item.addr)
             if start is not None:
@@ -1365,11 +1398,20 @@ def resolve_functions(bv: Any, items: Iterable[WorkItem]) -> dict[str, int]:
 
 
 def address_names(
-    bv: Any, items: Iterable[WorkItem], function_names_: dict[int, str], resolved: dict[str, int]
+    bv: Any,
+    items: Iterable[WorkItem],
+    function_names_: dict[int, str],
+    resolved: dict[str, int],
+    *,
+    poll: Callable[[], None] | None = None,
 ) -> dict[int, str]:
-    """Display names of item addresses: ``function+offset`` inside a function, else the symbol."""
+    """Display names of item addresses: ``function+offset`` inside a function, else the symbol.
+
+    ``poll`` works as in :func:`function_names`.
+    """
     result: dict[int, str] = {}
-    for item in items:
+    for count, item in enumerate(items):
+        _poll_every(poll, count)
         addr = item.addr
         if addr is None or addr in result or len(result) >= MAX_NAME_LOOKUPS:
             continue

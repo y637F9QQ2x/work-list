@@ -15,6 +15,7 @@ import copy
 import enum
 import itertools
 import json
+import sys
 from typing import Any, Callable, Iterator
 
 from . import log
@@ -76,6 +77,7 @@ __all__ = [
     "queue_answers",
     "reset",
     "set_ui_enabled",
+    "set_ui_module_loadable",
     "show_markdown_report",
     "show_message_box",
     "show_plain_text_report",
@@ -177,6 +179,23 @@ def core_ui_enabled() -> bool:
 def set_ui_enabled(value: bool) -> None:
     global _ui_enabled
     _ui_enabled = bool(value)
+
+
+_ui_module_loadable = False
+
+
+def set_ui_module_loadable(value: bool) -> None:
+    """Test hook: let the fake ``binaryninjaui`` be imported (off by default and after :func:`reset`).
+
+    The real module loads only inside the Binary Ninja UI; by default the fake refuses
+    to load as well, so tests see the plugin as it runs headless.
+    """
+    global _ui_module_loadable
+    _ui_module_loadable = bool(value)
+
+
+def ui_module_loadable() -> bool:
+    return _ui_module_loadable and _ui_enabled
 
 
 def execute_on_main_thread(func: Callable[[], Any]) -> None:
@@ -1144,3 +1163,6 @@ def reset() -> None:
     main_thread_calls.clear()
     log.reset()
     set_ui_enabled(True)
+    set_ui_module_loadable(False)
+    if getattr(sys.modules.get("binaryninjaui"), "FAKE", False):
+        del sys.modules["binaryninjaui"]  # loaded by a test: the next import decides again

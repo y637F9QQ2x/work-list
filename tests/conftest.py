@@ -1,9 +1,10 @@
-"""Test configuration: the fake ``binaryninja`` package must win over any real one.
+"""Test configuration: the fake ``binaryninja``, ``binaryninjaui`` and ``PySide6`` must win over real ones.
 
 This runs before any test module is imported: the fake package directory, the
 repository root and the tests directory (for ``_support``) go to the front of
-``sys.path``, and any already imported real ``binaryninja`` modules are dropped
-from ``sys.modules``.
+``sys.path``, and any already imported real modules of those names are dropped
+from ``sys.modules``.  The tests never start the real Qt: the sidebar is tested
+with the stand-ins in ``tests/fake_binaryninja/PySide6`` and ``binaryninjaui``.
 """
 
 from __future__ import annotations
@@ -14,18 +15,22 @@ import sys
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(TESTS_DIR)
 FAKE_DIR = os.path.join(TESTS_DIR, "fake_binaryninja")
+_FAKED = ("binaryninja", "binaryninjaui", "PySide6", "shiboken6")
 
 for _path in (TESTS_DIR, REPO_ROOT, FAKE_DIR):
     while _path in sys.path:
         sys.path.remove(_path)
     sys.path.insert(0, _path)
-for _name in [name for name in sys.modules if name == "binaryninja" or name.startswith("binaryninja.")]:
+for _name in [name for name in sys.modules if name.split(".")[0] in _FAKED]:
     del sys.modules[_name]
 
 import binaryninja  # noqa: E402  (the fake, by construction)
 import pytest  # noqa: E402
+from PySide6 import QtWidgets  # noqa: E402  (the fake as well)
 
 assert getattr(binaryninja, "FAKE", False), "the real binaryninja module was imported"
+assert getattr(QtWidgets, "FAKE", False), "the real PySide6 was imported"
+assert os.path.abspath(QtWidgets.__file__).startswith(FAKE_DIR), "the real PySide6 was imported"
 
 from _support import Clock, Ids  # noqa: E402
 

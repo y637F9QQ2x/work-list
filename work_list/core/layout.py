@@ -43,11 +43,13 @@ __all__ = [
     "MAX_INDEX_VALUE_LENGTH",
     "MAX_ITEM_VALUE_LENGTH",
     "Assembled",
+    "IndexIds",
     "SavePlan",
     "StoredItem",
     "assemble",
     "backup_document",
     "decode_index",
+    "decode_index_counted",
     "decode_item",
     "encode_index",
     "encode_item",
@@ -183,27 +185,47 @@ def encode_index(ids: Iterable[str]) -> str:
     return _dumps({"format": INDEX_FORMAT, "schema": CURRENT_SCHEMA, "ids": ordered})
 
 
+class IndexIds(list):  # type: ignore[type-arg]
+    """The ids :func:`decode_index` returns: a list of str that also says how many entries were dropped."""
+
+    dropped: int = 0
+
+
 def decode_index(raw: Any) -> list[str]:
     """The ids of a stored index; invalid and repeated entries are dropped.
 
     Raises :class:`ParseError` when the value is not an index at all
-    (:class:`NewerSchemaError` when it was written with a newer schema).
+    (:class:`NewerSchemaError` when it was written with a newer schema).  The result
+    is an :class:`IndexIds` list whose ``dropped`` attribute counts the invalid
+    entries, the repeated ids and the entries past :data:`MAX_ITEMS`.  The index only
+    orders the items, so a dropped entry loses no item; the caller reports the count.
     """
     data = _object(raw, "item index", INDEX_FORMAT, MAX_INDEX_VALUE_LENGTH)
     entries = data.get("ids")
     if not isinstance(entries, list):
         raise ParseError("the item index has no 'ids' list")
-    result: list[str] = []
+    result = IndexIds()
     seen: set[str] = set()
+    dropped = max(len(entries) - MAX_ITEMS, 0)
     for entry in entries[:MAX_ITEMS]:
         try:
             item_id = validate_id(entry)
         except ValidationError:
+            dropped += 1
             continue
-        if item_id not in seen:
-            seen.add(item_id)
-            result.append(item_id)
+        if item_id in seen:
+            dropped += 1
+            continue
+        seen.add(item_id)
+        result.append(item_id)
+    result.dropped = dropped
     return result
+
+
+def decode_index_counted(raw: Any) -> tuple[list[str], int]:
+    """``(ids, dropped)``: :func:`decode_index` and the number of entries it dropped."""
+    ids = decode_index(raw)
+    return list(ids), getattr(ids, "dropped", 0)
 
 
 # ---------------------------------------------------------------- assembly

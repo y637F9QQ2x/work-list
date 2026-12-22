@@ -469,9 +469,11 @@ parser (2000 iterations each), round-trip tests for JSON and CSV, CSV checks aga
 Python's `csv` module and each rule of the RFC 4180 grammar, RFC 3339 timestamp
 cases, property tests of the merge and of the per-item storage, collaboration
 snapshots merged key by key, and end-to-end merges between copies at different image
-bases and after a rebase. The sidebar tests use real Qt widgets and run where PySide6
-is installed. The coverage report fails below 90% line and branch coverage of the
-core. The suite runs on Python 3.10 to 3.13.
+bases and after a rebase. The sidebar tests use small stand-ins for `PySide6` and
+`binaryninjaui` in the same folder and never load the real Qt, so they run everywhere;
+painting, layout and real scrolling are checked inside Binary Ninja only. The coverage
+report fails below 90% line and branch coverage of the core. The suite runs on Python
+3.10 to 3.13.
 
 | Environment variable | Effect |
 |---|---|

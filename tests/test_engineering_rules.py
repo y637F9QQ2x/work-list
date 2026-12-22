@@ -190,11 +190,37 @@ def _calls_by_function(tree: ast.AST):
     return found
 
 
+def _os_problems(tree: ast.AST) -> list[str]:
+    """Ways around the ``os.<name>(...)`` check: ``from os import <dangerous>`` and ``import os as <alias>``."""
+    problems = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and not node.level and node.module == "os":
+            for alias in node.names:
+                if alias.name == "*" or alias.name in DANGEROUS_OS or alias.name.startswith(DANGEROUS_OS_PREFIXES):
+                    problems.append(f"{node.lineno}: from os import {alias.name}")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "os" and alias.asname not in (None, "os"):
+                    problems.append(f"{node.lineno}: import os as {alias.asname}")
+    return problems
+
+
+def test_the_os_alias_check_finds_the_ways_around_it():
+    found = _os_problems(
+        ast.parse(
+            "from os import system\nfrom os import spawnv as s\nfrom os import *\nimport os as o\n"
+            "from os import path, getcwd\nimport os\nimport os.path\nfrom os.path import join\n"
+        )
+    )
+    assert found == ["1: from os import system", "2: from os import spawnv", "3: from os import *", "4: import os as o"]
+
+
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
 def test_no_dynamic_code_processes_or_network(path):
     tree = _tree(path)
     for level, module, _ in _imports(tree):
         assert level or module.split(".")[0] not in DANGEROUS_MODULES, f"{_rel(path)} imports {module}"
+    assert not _os_problems(tree), f"{_rel(path)}: {_os_problems(tree)}"
     for function, node in _calls_by_function(tree):
         func = node.func
         if isinstance(func, ast.Name):

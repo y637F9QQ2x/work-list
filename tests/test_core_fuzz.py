@@ -13,6 +13,7 @@ from dataclasses import replace
 import pytest
 
 from _support import Clock, Ids, json_mutations, mutate, random_item, random_items, random_label, random_text
+from work_list.core.backups import MAX_BACKUP_ENTRIES, BackupInfo, decode_backup_index, encode_backup_index
 from work_list.core.errors import ParseError, ValidationError
 from work_list.core.exporters import (
     conflicts_to_markdown,
@@ -25,12 +26,14 @@ from work_list.core.exporters import (
     to_markdown,
     to_text,
 )
+from work_list.core.layout import StoredItem, decode_index, decode_index_counted, decode_item, encode_index, encode_item
 from work_list.core.lineage import MAX_SNAPSHOTS, ExportEntry, decode_export_index, encode_export_index
 from work_list.core.merge import ConflictKind, Side, three_way_merge
 from work_list.core.models import Priority, Status, WorkItem, normalize_timestamp, parse_address, parse_labels
 from work_list.core.query import build_query, parse_query
 from work_list.core.reader import ByteReader, decode_text
 from work_list.core.store import (
+    MAX_ITEMS,
     SORT_KEYS,
     Filter,
     Sort,
@@ -335,6 +338,95 @@ def test_fuzz_export_index():
         accepted += 1
         assert len(result) <= MAX_SNAPSHOTS and all(isinstance(entry, ExportEntry) for entry in result)
         assert decode_export_index(encode_export_index(result)) == result
+    assert accepted > 0
+
+
+_ITEM_VALUE = encode_item(random_items(random.Random(13), 1)[0], 0x400000)
+_INDEX_VALUE = encode_index(["a1", "b2", "c" * 32, "d-4"])
+_BACKUP_INDEX = encode_backup_index(
+    [BackupInfo("a" * 32, "2026-01-01T00:00:00Z", "before merging theirs.json"), BackupInfo("b" * 32, "", "")]
+)
+
+
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["text", "bytes"])
+def test_fuzz_decode_item(as_bytes):
+    """Stored item values (written by any copy, merged by collaboration) only raise ParseError."""
+    rng = random.Random(SEED)
+    accepted = 0
+    for mutated in json_mutations(rng, _ITEM_VALUE, ITERATIONS):
+        raw = mutated.encode("utf-8", "surrogatepass") if as_bytes else mutated
+        expected = rng.choice([None, "x", None])
+        try:
+            stored = decode_item(raw, expected)
+        except ParseError:
+            continue
+        accepted += 1
+        assert isinstance(stored, StoredItem) and isinstance(stored.item, WorkItem)
+        assert expected is None or stored.item.id == expected
+        assert decode_item(encode_item(stored.item, stored.image_base)) == stored  # what is accepted survives
+    assert accepted > 0
+
+
+def test_fuzz_decode_item_structures():
+    rng = random.Random(SEED)
+    for _ in range(ITERATIONS):
+        document = {rng.choice(["format", "schema", "image_base", "item", "extra"]): _random_json_value(rng) for _ in range(rng.randint(0, 5))}
+        if rng.random() < 0.7:
+            document.update({"format": "work-list-item", "schema": 2})
+        if rng.random() < 0.6:
+            document["item"] = _random_json_value(rng)
+        try:
+            stored = decode_item(json.dumps(document))
+        except ParseError:
+            continue
+        assert decode_item(encode_item(stored.item, stored.image_base)) == stored
+
+
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["text", "bytes"])
+def test_fuzz_decode_index(as_bytes):
+    rng = random.Random(SEED)
+    accepted = 0
+    for mutated in json_mutations(rng, _INDEX_VALUE, ITERATIONS):
+        raw = mutated.encode("utf-8", "surrogatepass") if as_bytes else mutated
+        try:
+            ids, dropped = decode_index_counted(raw)
+        except ParseError:
+            with pytest.raises(ParseError):
+                decode_index(raw)
+            continue
+        accepted += 1
+        assert decode_index(raw) == ids and dropped >= 0
+        assert len(ids) == len(set(ids)) <= MAX_ITEMS and all(isinstance(item_id, str) for item_id in ids)
+        assert decode_index(encode_index(ids)) == ids
+    assert accepted > 0
+
+
+def test_fuzz_decode_index_structures():
+    rng = random.Random(SEED)
+    for _ in range(ITERATIONS):
+        entries = [rng.choice(["a1", "a1", "", "bad id", 5, None, "x" * 300, "b2", ["a1"]]) for _ in range(rng.randint(0, 8))]
+        document = {"format": "work-list-index", "schema": rng.choice([2, 2, 1, 3, "2"]), "ids": entries}
+        try:
+            ids, dropped = decode_index_counted(json.dumps(document))
+        except ParseError:
+            continue
+        assert len(ids) + dropped == len(entries)  # every entry is either used or counted
+
+
+@pytest.mark.parametrize("as_bytes", [False, True], ids=["text", "bytes"])
+def test_fuzz_decode_backup_index(as_bytes):
+    rng = random.Random(SEED)
+    accepted = 0
+    for mutated in json_mutations(rng, _BACKUP_INDEX, ITERATIONS):
+        raw = mutated.encode("utf-8", "surrogatepass") if as_bytes else mutated
+        try:
+            entries = decode_backup_index(raw)
+        except ParseError:
+            continue
+        accepted += 1
+        assert len(entries) <= MAX_BACKUP_ENTRIES and all(isinstance(entry, BackupInfo) for entry in entries)
+        assert len({entry.digest for entry in entries}) == len(entries)
+        assert decode_backup_index(encode_backup_index(entries)) == entries
     assert accepted > 0
 
 

@@ -26,6 +26,7 @@ from work_list.core.layout import (
     assemble,
     backup_document,
     decode_index,
+    decode_index_counted,
     decode_item,
     encode_index,
     encode_item,
@@ -132,6 +133,19 @@ class TestIndex:
     def test_invalid_entries_are_dropped(self):
         raw = _value(format="work-list-index", schema=2, ids=["a", "a", 5, "", "-bad", "b"])
         assert decode_index(raw) == ["a", "b"]
+
+    def test_dropped_entries_are_counted(self, monkeypatch):
+        raw = _value(format="work-list-index", schema=2, ids=["a", "a", 5, "", "-bad", "b"])
+        assert decode_index_counted(raw) == (["a", "b"], 4)
+        ids = decode_index(raw)
+        assert ids == ["a", "b"] and isinstance(ids, list) and ids.dropped == 4  # still a plain list of ids
+        assert decode_index_counted(encode_index(["a", "b"])) == (["a", "b"], 0)
+        monkeypatch.setattr(layout_module, "MAX_ITEMS", 2)
+        over = _value(format="work-list-index", schema=2, ids=["a", "a", "b", "c", "d"])
+        assert decode_index_counted(over) == (["a"], 4)  # one repeated id, three past the limit
+        assert decode_index(over) == ["a"]
+        with pytest.raises(ParseError):
+            decode_index_counted(_value(format="work-list-index", schema=2))
 
     @pytest.mark.parametrize(
         "raw",

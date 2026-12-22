@@ -49,6 +49,7 @@ __all__ = [
     "CSV_COLUMNS",
     "MAX_CSV_COLUMNS",
     "MAX_CSV_FIELD_LENGTH",
+    "POLL_ROWS",
     "conflicts_to_markdown",
     "describe_conflict",
     "field_text",
@@ -70,6 +71,8 @@ __all__ = [
 CSV_COLUMNS: tuple[str, ...] = FIELD_NAMES
 MAX_CSV_COLUMNS = 64
 MAX_CSV_FIELD_LENGTH = 65_536
+POLL_ROWS = 256
+"""Rows (and notes sections) :func:`to_markdown` writes between two calls of its ``poll``."""
 
 # ASCII and full-width formula starters (= + - @ |), tab, CR and the apostrophe.
 _FORMULA_TRIGGERS = frozenset("=+-@|\t\r'\uff1d\uff0b\uff0d\uff20\uff5c")
@@ -564,6 +567,7 @@ def to_markdown(
     warnings: Iterable[str] = (),
     max_note_chars: int | None = None,
     max_detail_chars: int | None = None,
+    poll: Callable[[], None] | None = None,
 ) -> str:
     """Markdown report: summary, a table of the items, then each item's notes.
 
@@ -578,7 +582,9 @@ def to_markdown(
     ``empty_message`` is shown when there are no items and ``warnings`` above the
     summary.  For reports shown in the UI, ``max_note_chars`` cuts each item's
     notes and ``max_detail_chars`` stops adding notes sections once their text
-    exceeds it (both say so in the report); None shows everything.
+    exceeds it (both say so in the report); None shows everything.  ``poll`` is
+    called every :data:`POLL_ROWS` rows and notes sections; it may raise (for
+    example when the user cancelled the export) to stop the work.
     """
     entries = _items(items)
     limit = _limit(max_rows)
@@ -597,7 +603,9 @@ def to_markdown(
     shown = entries if limit is None else entries[:limit]
     lines.append("| ID | Status | Priority | Title | Address | Function | Owner | Labels | Updated |")
     lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
-    for item in shown:
+    for row, item in enumerate(shown):
+        if poll is not None and row % POLL_ROWS == 0:
+            poll()
         cells = [
             f"`{item.short_id}`",
             _md(item.status.label),
@@ -621,6 +629,8 @@ def to_markdown(
         lines += ["", "## Notes"]
         used = 0
         for index, item in enumerate(noted):
+            if poll is not None and index % POLL_ROWS == 0:
+                poll()
             if _over_budget(used, budget):
                 rest = len(noted) - index
                 noun = "item is" if rest == 1 else "items are"

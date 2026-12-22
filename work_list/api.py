@@ -85,12 +85,13 @@ def query(bv: Any, text: str = "") -> list[WorkItem]:
     """Items matching a search such as ``"status:open label:crypto fn:main key"``.
 
     The syntax is the one of Work List > Search...; the result is in report order
-    (open first, then by priority and address).
+    (open first, then by priority and address).  Function names are looked up only
+    when ``fn:`` or words need them, and only for the items the other criteria let
+    through.
     """
     store = _plugin._load(bv)
     criteria = parse_query(text)
-    found = store.filter(criteria, function_name_of=_plugin._function_namer(bv, store.items()))
-    return _plugin.REPORT_ORDER.apply(found)
+    return _plugin.REPORT_ORDER.apply(_plugin._matching(bv, store, criteria))
 
 
 def _values(bv: Any, spec: Mapping[str, Any]) -> dict[str, Any]:

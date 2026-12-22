@@ -347,6 +347,28 @@ class TestMarkdown:
     def test_deterministic(self, items):
         assert to_markdown(items) == to_markdown(list(items))
 
+    def test_poll_is_called_and_does_not_change_the_text(self, monkeypatch):
+        monkeypatch.setattr(exporters_module, "POLL_ROWS", 3)
+        many = [make_item(f"i{number:02d}", f"Item {number}", notes="n" if number % 2 else "") for number in range(10)]
+        calls = []
+        text = to_markdown(many, poll=lambda: calls.append(None))
+        assert text == to_markdown(many)
+        assert len(calls) == 4 + 2  # rows 0, 3, 6, 9 and notes sections 0, 3 (five items have notes)
+
+    def test_poll_may_stop_the_report(self, monkeypatch):
+        monkeypatch.setattr(exporters_module, "POLL_ROWS", 2)
+        many = [make_item(f"i{number:02d}", notes="n") for number in range(10)]
+        seen = []
+
+        def stop():
+            seen.append(None)
+            if len(seen) == 3:
+                raise LookupError("cancelled")  # any exception the caller chooses
+
+        with pytest.raises(LookupError, match="cancelled"):
+            to_markdown(many, poll=stop)
+        assert len(seen) == 3
+
 
 class TestText:
     def test_lines(self, items):

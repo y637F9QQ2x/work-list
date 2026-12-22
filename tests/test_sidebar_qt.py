@@ -1,58 +1,33 @@
-"""The Work List sidebar with real Qt widgets and a stand-in for binaryninjaui.
+"""The Work List sidebar with the stand-ins for PySide6 and binaryninjaui in tests/fake_binaryninja.
 
-Skipped where PySide6 is not installed (Binary Ninja ships it; plain CI may not).
+The real Qt is never loaded here.  The stand-ins hold widget state and call signals
+synchronously; painting, layout, the event loop and real scrolling are not modelled,
+so how the sidebar looks and behaves inside Binary Ninja is not verified by these tests.
 """
 
 from __future__ import annotations
 
-import sys
-import types
-
 import pytest
 
-QtWidgets = pytest.importorskip("PySide6.QtWidgets")
-
-import binaryninja as bn  # noqa: E402
-from _support import make_item  # noqa: E402
-from work_list import bn_adapter as adapter  # noqa: E402
-from work_list import plugin  # noqa: E402
-from work_list.core.models import Status  # noqa: E402
-from work_list.core.store import WorkListStore  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def app():
-    return QtWidgets.QApplication.instance() or QtWidgets.QApplication(["work-list-tests"])
+import binaryninja as bn
+from _support import make_item
+from PySide6 import QtWidgets
+from work_list import bn_adapter as adapter
+from work_list import plugin
+from work_list.core.models import Status
+from work_list.core.store import WorkListStore
 
 
 @pytest.fixture
-def ui(app, monkeypatch):
-    module = types.ModuleType("binaryninjaui")
+def ui():
+    """The fake binaryninjaui, loadable as inside the Binary Ninja UI (the fake API's reset unloads it)."""
+    assert QtWidgets.FAKE
+    bn.set_ui_module_loadable(True)
+    import binaryninjaui
 
-    class SidebarWidget(QtWidgets.QWidget):
-        def __init__(self, name):
-            QtWidgets.QWidget.__init__(self)
-            self.name = name
-
-    class SidebarWidgetType:
-        def __init__(self, icon, name):
-            self.icon, self.name = icon, name
-
-    class Sidebar:
-        types: list = []
-
-        @classmethod
-        def addSidebarWidgetType(cls, widget_type):  # noqa: N802
-            cls.types.append(widget_type)
-
-    module.SidebarWidget = SidebarWidget
-    module.SidebarWidgetType = SidebarWidgetType
-    module.Sidebar = Sidebar
-    module.SidebarWidgetLocation = types.SimpleNamespace(RightContent="right")
-    module.SidebarContextSensitivity = types.SimpleNamespace(SelfManagedSidebarContext="self")
-    monkeypatch.setitem(sys.modules, "binaryninjaui", module)
+    assert binaryninjaui.FAKE
     plugin._register_settings()
-    return module
+    return binaryninjaui
 
 
 @pytest.fixture
@@ -224,6 +199,34 @@ class TestSidebar:
         assert plugin._register_sidebar() is False
         assert bn.log.find("warn", "could not add the Work List sidebar: no")
 
+    def test_signals_are_connected(self, widget, view):
+        """The table's signals reach the sidebar's slots (the stand-ins call them synchronously)."""
+        widget.open_only.setChecked(False)
+        widget.table.horizontalHeader().sectionClicked.emit(3)  # a header click sorts
+        assert _titles(widget)[0] == "General"
+        header = widget.table.horizontalHeader()
+        assert header.isSortIndicatorShown() and header.sortIndicatorSection() == 3
+        widget.table.horizontalHeader().sectionClicked.emit(3)
+        assert _titles(widget)[-1] == "General" and header.sortIndicatorOrder() == 1  # descending
+        row = _titles(widget).index("Open item")
+        widget.table.cellDoubleClicked.emit(row, 2)  # a double click goes to the item
+        assert view.navigations[-1][1] == 0x400110
+        point = widget.table.visualItemRect(widget.table.item(row, 0)).center()
+        widget.table.customContextMenuRequested.emit(point)  # a right click builds and shows the menu
+        widget.search.setText("zzz")
+        widget._debounce.timeout.emit()
+        assert _titles(widget) == [] and widget.status.text() == "0 of 3 work items shown"
+
+    def test_the_sidebar_needs_the_ui_module(self, view):
+        with pytest.raises(ImportError):
+            import binaryninjaui  # noqa: F401  (outside the UI it does not load)
+        assert plugin._register_sidebar() is False
+        bn.set_ui_module_loadable(True)
+        bn.set_ui_enabled(False)  # headless: no sidebar, whatever binaryninjaui does
+        assert plugin._register_sidebar() is False
+        bn.set_ui_enabled(True)
+        assert plugin._register_sidebar() is True
+
 
 KERNEL = 0xFFFFFFFF81000000
 
@@ -305,7 +308,6 @@ class TestRefreshKeepsThePlace:
         created = ui.Sidebar.types[-1].createWidget(None, view)
         created.resize(400, 300)
         created.show()
-        QtWidgets.QApplication.processEvents()
         yield created
         created.timer.stop()
         created.close()
