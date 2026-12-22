@@ -476,6 +476,7 @@ core. The suite runs on Python 3.10 to 3.13.
 | Environment variable | Effect |
 |---|---|
 | `BN_PYTHON_DIR` | The `python` folder of a Binary Ninja installation: `tests/test_api_conformance.py` compares the stand-in API with its sources (the usual install folders are tried without it; the test is skipped where none is found). |
+| `WORK_LIST_PERF` | Set to any value to also check elapsed-time budgets (for example that parsing JSON stays linear); without it the timed tests run their work and functional checks only. |
 
 ## License
 

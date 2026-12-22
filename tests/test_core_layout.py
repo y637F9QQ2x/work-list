@@ -29,6 +29,7 @@ from work_list.core.layout import (
     decode_item,
     encode_index,
     encode_item,
+    inexact_backup_values,
     order_items,
     plan_save,
 )
@@ -360,11 +361,14 @@ class TestBackupDocument:
         document = json.loads(text)
         assert document["image_base"] == 0x400000 and document["items"][0]["id"] == "a"
         assert document["items"][1] == 7 and document["items"][2] == {"nested": [1.5, "nan", "b", None, True]}
-        assert document["items"][3] == "\ufffd" and document["items"][4] == {"id": "y", "title": ""}
+        # Bytes that are not UTF-8 are kept as base64; an item value of a newer schema keeps its header.
+        assert document["items"][3] == {"unreadable": True, "encoding": "base64", "data": "/w=="}
+        assert document["items"][4] == json.loads(unreadable["y"])
         assert document["items"][5] == "{oops"
         result = decode_document(text, strict=False)
         assert [item.id for item in result.items] == ["a"] and result.skipped == 5
         assert "image_base" not in json.loads(backup_document([], {}))
+        assert inexact_backup_values(unreadable) == 1  # only the NaN in "w" could not be kept exactly
 
     def test_deep_values_are_cut(self):
         deep: object = "leaf"
@@ -372,10 +376,12 @@ class TestBackupDocument:
             deep = [deep]
         text = backup_document([], {"d": deep})
         assert text.count("[") <= 18
+        assert inexact_backup_values({"d": deep}) == 1
 
     def test_odd_values_are_described(self):
         text = backup_document([], {"o": object(), "t": ("a",)})
         assert json.loads(text)["items"][0] == "a value of type object" and json.loads(text)["items"][1] == ["a"]
+        assert inexact_backup_values({"o": object(), "t": ("a",)}) == 1
 
     def test_size_limit(self, monkeypatch):
         monkeypatch.setattr(layout_module, "MAX_INPUT_BYTES", 50)
@@ -399,6 +405,76 @@ class TestBackupDocument:
         assert text.isascii() and "\\ud800" in text and "\\u00e9" in text
         result = decode_document(text, strict=False)
         assert [item.title for item in result.items] == ["T\xe9st"] and result.skipped == 1
+
+
+class TestBackupsKeepUnreadableValuesExactly:
+    """A backup made before the list is replaced can be the only copy of an unreadable value."""
+
+    @staticmethod
+    def _entries(text):
+        return json.loads(text)["items"]
+
+    def test_bytes_that_are_not_utf8_are_kept_as_base64(self):
+        import base64
+
+        raw = {
+            "bad": b"\xff\xfe{\x80\x00",  # not UTF-8: decode_text refuses it
+            "huge": bytearray(b"\xc3" * (MAX_ITEM_VALUE_LENGTH + 1)),  # too long to parse and not UTF-8
+            "nested": [b"\x81", {"k": b"ok"}],
+        }
+        entries = self._entries(backup_document([], raw))
+        assert [base64.b64decode(entries[0]["data"])] == [raw["bad"]] and entries[0]["encoding"] == "base64"
+        assert base64.b64decode(entries[1]["data"]) == bytes(raw["huge"]) and entries[1]["unreadable"] is True
+        assert entries[2] == [{"unreadable": True, "encoding": "base64", "data": "gQ=="}, {"k": "ok"}]
+        assert inexact_backup_values(raw) == 0
+        assert decode_document(backup_document([], raw), strict=False).skipped == 3
+
+    def test_utf8_bytes_and_text_past_the_parse_budget_are_kept(self, monkeypatch):
+        monkeypatch.setattr(layout_module, "_BACKUP_PARSE_BUDGET", 0)
+        raw = {"a": "T\xe9st".encode("utf-8") + b"{", "b": b"\xe9\x00", "c": "{\ud800"}
+        entries = self._entries(backup_document([], raw))
+        assert entries[0] == "T\xe9st{" and entries[1]["data"] == "6QA=" and entries[2] == "{\ud800"
+        assert inexact_backup_values(raw) == 0
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            {"image_base": 0x10000},  # recorded at another image base
+            {"schema": 3},  # written by a newer Work List
+            {"schema": True},
+            {"image_base": True},
+            {"revision": "r1"},  # a header key this version does not know
+        ],
+    )
+    def test_item_values_keep_a_header_the_document_does_not_repeat(self, header):
+        value = {"format": "work-list-item", "schema": 2, "image_base": 0x400000, "item": {"id": "y", "title": "Y"}}
+        value.update(header)
+        text = backup_document([], {"y": json.dumps(value)}, 0x400000)
+        assert self._entries(text) == [value]
+        # Read back, the value is an entry that cannot be read, not an item at the wrong place.
+        result = decode_document(text, strict=False)
+        assert result.items == [] and result.skipped == 1
+
+    def test_an_item_value_whose_header_matches_keeps_only_the_item(self):
+        for base, header in [(0x400000, {"image_base": 0x400000}), (None, {}), (None, {"image_base": None})]:
+            value = {"format": "work-list-item", "schema": 2, **header, "item": {"id": "y", "title": "Y", "addr": 5}}
+            text = backup_document([], {"y": json.dumps(value)}, base)
+            assert self._entries(text) == [value["item"]]
+            assert [item.addr for item in decode_document(text, strict=False).items] == [5]
+        # The same base given another way still differs from no base at all.
+        value = {"format": "work-list-item", "schema": 2, "item": {"id": "y", "title": "Y"}}
+        assert self._entries(backup_document([], {"y": json.dumps(value)}, 0x400000)) == [value]
+
+    def test_what_json_cannot_hold_is_counted(self):
+        raw = {
+            "keys": {1: "a", "1": "b"},  # str(1) collides with "1"
+            "nan": [float("inf")],
+            "odd": {"x": {1, 2}},
+            "fine": {"x": [1, "two", None, b"three", 4.5]},
+            "text": "{not json",
+        }
+        assert inexact_backup_values(raw) == 3
+        assert inexact_backup_values({}) == 0
 
 
 class TestBackupParseBudget:

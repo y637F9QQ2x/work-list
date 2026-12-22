@@ -307,6 +307,20 @@ class TestBackupDescriptions:
         assert info.origin == "before merging t.json" and key == adapter.BACKUP_METADATA_KEY
         assert adapter.backup_current(view, "again") is False  # the same list
 
+    def test_values_a_backup_cannot_keep_exactly_are_reported(self, view):
+        adapter.save_store(view, _store(make_item("a")))
+        deep: object = "leaf"
+        for _ in range(40):
+            deep = [deep]
+        view.store_metadata(ITEM + "deep", deep)
+        view.store_metadata(ITEM + "bytes", b"\xff\xfe")  # kept exactly (as base64): not counted
+        adapter.load_store(view)  # the first load backs up the unreadable values
+        message = "1 stored work item value that cannot be read is not kept exactly in the backup"
+        assert len(bn.log.find("warn", message)) == 1
+        assert adapter.backup_current(view, "before merging t.json") is True
+        assert len(bn.log.find("warn", message)) == 2
+        assert view.metadata_store[ITEM + "deep"] == deep  # the stored value is left as it is
+
     def test_backup_current_failure(self, view, monkeypatch):
         adapter.save_store(view, _store(make_item("a")))
         monkeypatch.setattr(adapter, "backup_document", lambda *a: (_ for _ in ()).throw(adapter.WorkListError("big")))

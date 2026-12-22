@@ -220,6 +220,18 @@ class TestCsvItems:
     def test_blank_lines_are_skipped(self):
         assert [item.id for item in from_csv("\r\n\r\nid,title\r\n\r\na,t\r\n\r\n")] == ["a"]
 
+    @pytest.mark.parametrize("lead", [" \r\n", "\t\r\n", " \r\n\t \r\n\r\n", "\u3000\n"])
+    def test_whitespace_only_lines_before_the_header_are_blank(self, lead):
+        # The separator detection skips such lines, so the header must be chosen the same way.
+        text = lead + "id,title\r\na,T\r\n"
+        assert [(item.id, item.title) for item in from_csv(text)] == [("a", "T")]
+        result = load_csv(text)
+        assert [item.id for item in result.items] == ["a"] and not result.warnings and not result.skipped
+        semicolons = load_csv(lead + "id;title\r\nb;U\r\n")
+        assert [(item.id, item.title) for item in semicolons.items] == [("b", "U")]
+        with pytest.raises(ParseError, match="has no header row"):
+            from_csv(lead)
+
     @pytest.mark.parametrize(
         ("text", "message"),
         [

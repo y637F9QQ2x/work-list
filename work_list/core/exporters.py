@@ -406,7 +406,8 @@ def load_csv(
     diagnostics = _Diagnostics()
     if encoding is not None:
         diagnostics.warn(f"the file is not UTF-8 and was read as {encoding}; check its non-ASCII text")
-    header_index = next((index for index, record in enumerate(records) if record != [""]), None)
+    # Records whose cells are all whitespace are blank, as for the separator detection.
+    header_index = next((index for index, record in enumerate(records) if any(cell.strip() for cell in record)), None)
     if header_index is None:
         raise ParseError("the CSV input has no header row")
     columns = _csv_header(records[header_index], strict, diagnostics, id_factory is None)

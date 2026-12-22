@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import functools
 import html
 import json
@@ -1028,13 +1029,29 @@ def show_selection_items(bv: Any, addr: int, length: int) -> None:
     _report(bv, f"Work Items in {addr:#x}-{end:#x}", items, empty=empty, report=report)
 
 
+def _without_names(criteria: Filter) -> Filter:
+    """``criteria`` without the ones that need function names (``function``, ``search_text``).
+
+    A copy, so the criteria already normalised are not normalised again.
+    """
+    cheap = copy.copy(criteria)
+    object.__setattr__(cheap, "function", None)
+    object.__setattr__(cheap, "search_text", None)
+    return cheap
+
+
 def _run_query(bv: Any, query: str) -> None:
     try:
         criteria = parse_query(query)
     except ValidationError as exc:
         raise WorkListError(f"{exc} (see README: Search syntax)") from None
     store, report = _load_reported(bv)
-    found = store.filter(criteria, function_name_of=_function_namer(bv, store.items()))
+    if criteria.function is None and criteria.search_text is None:
+        found = store.filter(criteria)  # no function names needed
+    else:
+        # Function names are looked up only for the items the other criteria let through.
+        candidates = store.filter(_without_names(criteria))
+        found = criteria.apply(candidates, _function_namer(bv, candidates))
     _report(
         bv,
         f"Work Items Matching '{query}'",

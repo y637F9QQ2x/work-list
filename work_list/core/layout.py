@@ -26,6 +26,7 @@ is pure standard library code; the key names are chosen by the caller.
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 from dataclasses import dataclass, field, replace
@@ -50,6 +51,7 @@ __all__ = [
     "decode_item",
     "encode_index",
     "encode_item",
+    "inexact_backup_values",
     "order_items",
     "plan_save",
 ]
@@ -347,21 +349,83 @@ def plan_save(
 # -------------------------------------------------------------------- backups
 
 
-def _plain(value: Any, depth: int = 0) -> Any:
-    """A JSON-ready copy of a stored metadata value (bytes become text)."""
+def _plain(value: Any, depth: int = 0, inexact: list[None] | None = None) -> Any:
+    """A JSON-ready copy of a stored metadata value.
+
+    Bytes that are UTF-8 become text; other bytes are kept as base64 in
+    ``{"unreadable": true, "encoding": "base64", "data": ...}``, so no byte is lost.
+    What JSON cannot hold exactly (nesting deeper than :data:`_MAX_RAW_DEPTH`, numbers
+    that are not finite, keys that are not text, values of other types) is described
+    instead, and each such change is appended to ``inexact``.
+    """
     if depth > _MAX_RAW_DEPTH:
+        _note(inexact)
         return describe(value)
     if value is None or isinstance(value, (bool, int, str)):
         return value
     if isinstance(value, float):
-        return value if math.isfinite(value) else repr(value)
+        if math.isfinite(value):
+            return value
+        _note(inexact)
+        return repr(value)
     if isinstance(value, (bytes, bytearray)):
-        return bytes(value).decode("utf-8", errors="replace")
+        data = bytes(value)
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return {"unreadable": True, "encoding": "base64", "data": base64.b64encode(data).decode("ascii")}
     if isinstance(value, (list, tuple)):
-        return [_plain(entry, depth + 1) for entry in value]
+        return [_plain(entry, depth + 1, inexact) for entry in value]
     if isinstance(value, dict):
-        return {str(key): _plain(entry, depth + 1) for key, entry in value.items()}
+        result: dict[str, Any] = {}
+        for key, entry in value.items():
+            if not isinstance(key, str):
+                _note(inexact)  # str(key) may also collide with another key
+            result[str(key)] = _plain(entry, depth + 1, inexact)
+        return result
+    _note(inexact)
     return describe(value)
+
+
+def _note(inexact: list[None] | None) -> None:
+    if inexact is not None:
+        inexact.append(None)
+
+
+def inexact_backup_values(unreadable: Mapping[str, Any]) -> int:
+    """How many of the ``unreadable`` stored values :func:`backup_document` cannot keep exactly.
+
+    Text and bytes are always kept exactly; a value of another type is described
+    where JSON cannot hold it (see :func:`_plain`).
+    """
+    count = 0
+    for value in unreadable.values():
+        if isinstance(value, (str, bytes, bytearray)):
+            continue
+        inexact: list[None] = []
+        _plain(value, 0, inexact)
+        count += bool(inexact)
+    return count
+
+
+_ITEM_HEADER = frozenset({"format", "schema", "image_base", "item"})
+
+
+def _bare_item(entry: dict[str, Any], image_base: int | None) -> bool:
+    """True when an item value's header says nothing the backup document does not.
+
+    Only then is its ``item`` mapping kept alone; a value of a newer schema, recorded
+    at another image base or with other header keys is kept whole (header included).
+    """
+    schema, base = entry.get("schema"), entry.get("image_base")
+    return (
+        isinstance(entry.get("item"), dict)
+        and entry.get("format") == ITEM_FORMAT
+        and type(schema) is int
+        and schema == CURRENT_SCHEMA
+        and (base is None if image_base is None else type(base) is int and base == image_base)
+        and set(entry) <= _ITEM_HEADER
+    )
 
 
 def _readable_entry(raw: Any, *, parse: bool = True) -> tuple[Any, int]:
@@ -389,7 +453,10 @@ def backup_document(
 
     The unreadable values are kept as entries of the item list (decoded JSON where
     possible), so reading the backup reports them as entries that cannot be read
-    while the backup still holds their data.  Text is written as it is (not as
+    while the backup still holds their data.  An item value keeps its header unless
+    the header matches the document (see :func:`_bare_item`); bytes that are not
+    UTF-8 are kept as base64.  :func:`inexact_backup_values` counts the values that
+    JSON cannot hold exactly.  Text is written as it is (not as
     ``\\u`` escapes, which make CJK text about six times longer); only a document
     that cannot be UTF-8 encoded (an unpaired surrogate taken from an unreadable
     value) is escaped.  Raises :class:`CapacityError` for documents longer than the
@@ -398,13 +465,14 @@ def backup_document(
     :data:`_BACKUP_PARSE_BUDGET` characters of them are parsed; the rest are kept as text.
     """
     entries: list[Any] = [item.to_dict() for item in items]
+    base = validate_address(image_base, "image_base")
     parsed = 0  # characters handed to the JSON parser
     least = 0  # characters the entries kept as text take in the backup at the least
     for item_id in sorted(unreadable):
         entry, size = _readable_entry(unreadable[item_id], parse=parsed < _BACKUP_PARSE_BUDGET)
         parsed += size
-        if isinstance(entry, dict) and isinstance(entry.get("item"), dict):
-            entry = entry["item"]  # an item value: keep the item mapping
+        if isinstance(entry, dict) and _bare_item(entry, base):
+            entry = entry["item"]  # an item value whose header the document repeats
         if isinstance(entry, str):
             least += len(entry) + 2  # written with its quotes, escapes only add to it
             if least > MAX_INPUT_BYTES:
@@ -413,7 +481,6 @@ def backup_document(
                 )
         entries.append(entry)
     document: dict[str, Any] = {"format": FORMAT_NAME, "schema": CURRENT_SCHEMA}
-    base = validate_address(image_base, "image_base")
     if base is not None:
         document["image_base"] = base
     document["items"] = entries

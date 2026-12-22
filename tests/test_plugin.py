@@ -707,6 +707,38 @@ class TestReports:
             rows = [line.split(" | ")[0][3:-1] for line in bn.reports[-1]["contents"].split("\n") if line.startswith("| `")]
             assert sorted(rows) == expected, query
 
+    def test_search_looks_up_function_names_only_where_needed(self, plugin, view, monkeypatch):
+        items = [make_item(f"d{n}", f"Done {n}", addr=0x400110, status="done") for n in range(30)]
+        items += [make_item("o1", "Open one", addr=0x400110), make_item("o2", "Open two", addr=0x400210)]
+        put(view, *items)
+        looked_up: list[list[str]] = []
+        real = adapter.resolve_functions
+
+        def counting(bv, wanted):
+            looked_up.append([item.id for item in wanted])
+            return real(bv, wanted)
+
+        monkeypatch.setattr(adapter, "resolve_functions", counting)
+
+        def search(query):
+            looked_up.clear()
+            bn.queue_answers("get_text_line_input", query)
+            plugin.search_items(view)
+            rows = [line.split(" | ")[0][3:-1] for line in bn.reports[-1]["contents"].split("\n") if line.startswith("| `")]
+            return sorted(rows)
+
+        # No fn: and no words: names are looked up only for the report rows.
+        assert search("status:open") == ["o1", "o2"]
+        assert [sorted(ids) for ids in looked_up] == [["o1", "o2"]]
+        # fn: or words: only the items the other criteria let through are looked up.
+        assert search("status:open fn:main") == ["o1"]
+        assert [sorted(ids) for ids in looked_up] == [["o1", "o2"], ["o1"]]
+        assert search("status:open help") == ["o2"]
+        assert [sorted(ids) for ids in looked_up] == [["o1", "o2"], ["o2"]]
+        # Nothing else narrows the search: every item is looked up.
+        assert search("fn:main") == sorted(["o1"] + [f"d{n}" for n in range(30)])
+        assert len(looked_up[0]) == len(items)
+
     def test_search_syntax_errors_are_explained(self, plugin, view):
         put(view, make_item("a1", "x"))
         bn.queue_answers("get_text_line_input", "status:paused")

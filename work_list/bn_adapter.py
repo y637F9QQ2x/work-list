@@ -55,6 +55,7 @@ from .core.layout import (
     backup_document,
     decode_index,
     decode_item,
+    inexact_backup_values,
     plan_save,
 )
 from .core.lineage import (
@@ -570,6 +571,18 @@ def _backup(bv: Any, raw: Any, origin: str = "") -> bool:
     return True
 
 
+def _warn_inexact(bv: Any, unreadable: dict[str, Any]) -> None:
+    """Warn when a backup could not keep some unreadable stored values exactly."""
+    inexact = inexact_backup_values(unreadable)
+    if inexact:
+        which = "value that cannot be read is" if inexact == 1 else "values that cannot be read are"
+        get_logger(bv).log_warn(
+            f"{inexact} stored work item {which} "
+            "not kept exactly in the backup (parts nested too deeply or of a kind JSON cannot hold are described "
+            "instead); the stored values themselves are left unchanged"
+        )
+
+
 def backup_current(bv: Any, origin: str = "") -> bool:
     """Back up the stored list before it is replaced wholesale.
 
@@ -586,12 +599,12 @@ def backup_current(bv: Any, origin: str = "") -> bool:
         base = view_base(bv)
         try:
             assembled, _, _ = _assembled(bv, layout, base)
-            value = backup_document(
-                assembled.items, {key: layout.values[key] for key in assembled.unreadable}, base
-            )
+            unreadable = {key: layout.values[key] for key in assembled.unreadable}
+            value = backup_document(assembled.items, unreadable, base)
         except WorkListError as exc:
             get_logger(bv).log_error(f"could not back up the stored work list: {exc}")
             raise AdapterError(f"could not back up the stored work list ({exc}); nothing was changed") from None
+        _warn_inexact(bv, unreadable)
     else:
         value = layout.legacy
     if _backup(bv, value, origin):
@@ -940,6 +953,7 @@ def _load_items(
             except WorkListError as exc:
                 logger.log_error(f"could not back up the stored work items that cannot be read: {exc}")
             else:
+                _warn_inexact(bv, unreadable)
                 backed_up = _backup(bv, text, ORIGIN_UNREADABLE)
                 copied = backed_up or _is_backed_up(bv, text)
             _remember_copied(bv, problems, copied)
