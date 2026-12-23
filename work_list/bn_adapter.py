@@ -50,6 +50,7 @@ from .core.errors import NewerSchemaError, ParseError, ValidationError, WorkList
 from .core.exporters import load_csv, load_json
 from .core.layout import (
     Assembled,
+    IndexIds,
     StoredItem,
     assemble,
     backup_document,
@@ -164,7 +165,7 @@ _UNCOPIED: dict[int, Any] = {}  # per session: the unreadable values no backup c
 _PROTECTED: dict[int, Any] = {}
 _PROTECTED_GUARD = threading.Lock()
 _DECODED: dict[int, dict[str, tuple[Any, StoredItem | _Failure]]] = {}
-_INDEXES: dict[int, tuple[Any, list[str] | _Failure]] = {}
+_INDEXES: dict[int, tuple[Any, IndexIds | _Failure]] = {}
 _DECODED_GUARD = threading.Lock()
 
 
@@ -469,18 +470,19 @@ def _decoder(
     return decode, fresh
 
 
-def _index_ids(bv: Any, raw: Any) -> list[str]:
+def _index_ids(bv: Any, raw: Any) -> IndexIds:
     """:func:`decode_index` of a stored index, reusing the outcome for an unchanged value (per session).
 
     An index that cannot be read is remembered too, so it is not parsed again by every
     load and save while it is unchanged.  Entries the index drops (invalid, repeated or
     past the item limit) are logged as a warning when the value is decoded, not again
-    while it is unchanged; they only order the items, so no item is lost.
+    while it is unchanged; they only order the items, so no item is lost.  The result's
+    ``dropped`` says how many there are, so a save can rewrite the index cleanly.
     """
     session = _session_id(bv)
     with _DECODED_GUARD:
         cached = _INDEXES.get(session)
-    outcome: list[str] | _Failure
+    outcome: IndexIds | _Failure
     if cached is not None and _same_value(cached[0], raw):
         outcome = cached[1]
     else:
@@ -489,7 +491,7 @@ def _index_ids(bv: Any, raw: Any) -> list[str]:
         except ParseError as exc:
             outcome = _Failure(exc)
         else:
-            dropped = getattr(outcome, "dropped", 0)
+            dropped = outcome.dropped
             if dropped:
                 entries = "entry" if dropped == 1 else "entries"
                 get_logger(bv).log_warn(
@@ -500,15 +502,17 @@ def _index_ids(bv: Any, raw: Any) -> list[str]:
             _bounded_put(_INDEXES, session, (raw, outcome))
     if isinstance(outcome, _Failure):
         raise outcome.error()
-    return list(outcome)
+    ids = IndexIds(outcome)  # a copy: the cached list stays as it was decoded
+    ids.dropped = outcome.dropped
+    return ids
 
 
-def _assembled(bv: Any, layout: _Layout, base: int | None) -> tuple[Assembled, list[str] | None, str | None]:
+def _assembled(bv: Any, layout: _Layout, base: int | None) -> tuple[Assembled, IndexIds | None, str | None]:
     """``(assembled list, index ids or None, why the index cannot be read or None)``.
 
     Raises :class:`NewerSchemaError` when the index was written with a newer schema.
     """
-    index_ids: list[str] | None = None
+    index_ids: IndexIds | None = None
     index_error: str | None = None
     if layout.index is not None:
         try:
@@ -1030,8 +1034,8 @@ def save_store(bv: Any, store: WorkListStore) -> None:
     """Store the list, one value per item (refused while the stored list has a newer schema).
 
     Only the values of items that changed are written, values of deleted items are
-    removed, and the index is rewritten when the order or the set of items changed;
-    values that cannot be read are left alone.  A list still kept as one document
+    removed, and the index is rewritten when the order or the set of items changed
+    or it has entries that cannot be used; values that cannot be read are left alone.  A list still kept as one document
     (the older single-document layout) is converted, and the document is kept as a
     backup.
     """
@@ -1041,13 +1045,15 @@ def save_store(bv: Any, store: WorkListStore) -> None:
     items = store.items()
     stored: dict[str, StoredItem] = {}
     keep: list[str] = []
-    stored_index: list[str] | None = None
+    stored_index: IndexIds | None = None
     if layout.per_item:
         try:
             assembled, stored_index, _ = _assembled(bv, layout, base)
         except NewerSchemaError:
             raise _newer_error() from None
         stored, keep = assembled.stored, list(assembled.unreadable)
+        if stored_index is not None and stored_index.dropped:
+            stored_index = None  # entries that cannot be used: write a clean index, so they are not reported again
     elif layout.legacy is not None:
         try:
             _decode_stored(layout.legacy)  # a document of a newer version must not be converted

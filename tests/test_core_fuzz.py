@@ -26,7 +26,7 @@ from work_list.core.exporters import (
     to_markdown,
     to_text,
 )
-from work_list.core.layout import StoredItem, decode_index, decode_index_counted, decode_item, encode_index, encode_item
+from work_list.core.layout import StoredItem, decode_index, decode_item, encode_index, encode_item
 from work_list.core.lineage import MAX_SNAPSHOTS, ExportEntry, decode_export_index, encode_export_index
 from work_list.core.merge import ConflictKind, Side, three_way_merge
 from work_list.core.models import Priority, Status, WorkItem, normalize_timestamp, parse_address, parse_labels
@@ -389,7 +389,8 @@ def test_fuzz_decode_index(as_bytes):
     for mutated in json_mutations(rng, _INDEX_VALUE, ITERATIONS):
         raw = mutated.encode("utf-8", "surrogatepass") if as_bytes else mutated
         try:
-            ids, dropped = decode_index_counted(raw)
+            ids = decode_index(raw)
+            dropped = ids.dropped
         except ParseError:
             with pytest.raises(ParseError):
                 decode_index(raw)
@@ -407,7 +408,8 @@ def test_fuzz_decode_index_structures():
         entries = [rng.choice(["a1", "a1", "", "bad id", 5, None, "x" * 300, "b2", ["a1"]]) for _ in range(rng.randint(0, 8))]
         document = {"format": "work-list-index", "schema": rng.choice([2, 2, 1, 3, "2"]), "ids": entries}
         try:
-            ids, dropped = decode_index_counted(json.dumps(document))
+            ids = decode_index(json.dumps(document))
+            dropped = ids.dropped
         except ParseError:
             continue
         assert len(ids) + dropped == len(entries)  # every entry is either used or counted

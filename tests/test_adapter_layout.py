@@ -135,6 +135,30 @@ class TestCollaboration:
         assert _ids(view) == ["a", "b"]
         assert "has 1 entry that cannot be used" in bn.log.find("warn", "item index")[-1]
 
+    def test_a_save_rewrites_a_dirty_index(self, view):
+        adapter.save_store(view, _store(make_item("a"), make_item("b")))
+        bad = json.dumps({"format": "work-list-index", "schema": 2, "ids": ["b", "b", "bad id", 5, "a"]})
+        view.store_metadata(adapter.INDEX_METADATA_KEY, bad)
+        store, _ = adapter.load_store(view)
+        assert store.ids() == ["b", "a"] and len(bn.log.find("warn", "item index")) == 1
+        adapter.save_store(view, store)  # nothing changed but the index, which is dirty
+        assert json.loads(view.metadata_store[adapter.INDEX_METADATA_KEY])["ids"] == ["b", "a"]
+        for cache in ("_SNAPSHOTS", "_DECODED", "_INDEXES"):
+            getattr(adapter, cache).clear()  # a new session
+        assert adapter.load_store(view)[0].ids() == ["b", "a"]
+        assert len(bn.log.find("warn", "item index")) == 1  # the clean index is not reported again
+        adapter.save_store(view, adapter.load_store(view)[0])
+        assert len(bn.log.find("warn", "item index")) == 1
+
+    def test_index_ids_carry_the_dropped_count(self, view):
+        bad = json.dumps({"format": "work-list-index", "schema": 2, "ids": ["b", "b", "bad id", 5, "a"]})
+        first = adapter._index_ids(view, bad)
+        again = adapter._index_ids(view, bad)  # from the session cache
+        assert first == again == ["b", "a"] and first.dropped == again.dropped == 3
+        first.append("x")  # the caller's copy, not the cached list
+        assert adapter._index_ids(view, bad) == ["b", "a"]
+        assert adapter._index_ids(view, encode_index(["a"])).dropped == 0
+
 
 class TestKeyListing:
     """Loads and saves list the metadata keys without converting the other values."""

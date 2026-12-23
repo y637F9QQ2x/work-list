@@ -49,7 +49,6 @@ __all__ = [
     "assemble",
     "backup_document",
     "decode_index",
-    "decode_index_counted",
     "decode_item",
     "encode_index",
     "encode_item",
@@ -191,7 +190,7 @@ class IndexIds(list):  # type: ignore[type-arg]
     dropped: int = 0
 
 
-def decode_index(raw: Any) -> list[str]:
+def decode_index(raw: Any) -> IndexIds:
     """The ids of a stored index; invalid and repeated entries are dropped.
 
     Raises :class:`ParseError` when the value is not an index at all
@@ -220,12 +219,6 @@ def decode_index(raw: Any) -> list[str]:
         result.append(item_id)
     result.dropped = dropped
     return result
-
-
-def decode_index_counted(raw: Any) -> tuple[list[str], int]:
-    """``(ids, dropped)``: :func:`decode_index` and the number of entries it dropped."""
-    ids = decode_index(raw)
-    return list(ids), getattr(ids, "dropped", 0)
 
 
 # ---------------------------------------------------------------- assembly
