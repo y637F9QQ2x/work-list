@@ -70,7 +70,7 @@ def test_types(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version) and not version.startswith("v")
-    assert version == "1.0.4" == __version__
+    assert version == "1.0.5" == __version__
 
 
 def test_name(manifest):
