@@ -402,10 +402,11 @@ so menus can tell whether the list changed without reading it), `work_list.expor
   waits until a merge of a large file or a restore of a large backup has
   finished.
 - Reports list at most 2000 items, and the Merge Conflicts and Merge Preview reports
-  at most 2000 conflicts or items per section; the counts include all of them.
+  list at most 2000 conflicts or items per section; the counts include all of them.
   Reports also show at most 2000 characters of each item's notes and stop adding
-  notes after about two million characters. To read everything, narrow the report
-  with a search or export the list: exports keep every item and all notes.
+  notes after about two million characters. To see more items, narrow the report
+  with a search; to read everything, export the list (exports keep every item and
+  all notes).
 
 ## Prior art
 
