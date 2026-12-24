@@ -23,7 +23,7 @@ library.
 ## Where to find it
 
 Every command is under `Plugins > Work List` in the main menu and in the right-click
-menu of the disassembly, graph, IL and linear views. The commands can also be run
+menu of the disassembly, graph, IL and linear views. All commands can also be run
 from the command palette (`Ctrl+P` / `Cmd+P`) and bound to keys in the Keybindings
 preferences (for example `Work List\Next Open Item`). The `Work List` sidebar
 (checklist icon, right side) shows the list as a table that stays up to date (see
@@ -93,7 +93,7 @@ Saving an edit that changes nothing does not touch the item or its `Updated` tim
 
 If a form entry is invalid (for example an empty title or a label with `;`), the form
 opens again with everything you typed and the problem named at the top. Deleting asks
-for confirmation; deleted items cannot be brought back with Undo.
+for confirmation; deleted items cannot be brought back with `Undo`.
 
 New items get the owner and priority from the settings below.
 
@@ -168,9 +168,9 @@ refused with a message; they can be run again when it has finished.
 
 ## Sidebar
 
-The sidebar table has one row per item of the current file, with the columns status,
-priority, title, address, function, owner and labels. Type a search in the box at the
-top (same syntax as `Search...`) and untick `Open items only` to see done items as
+The `Work List` sidebar shows the items of the current file in a table with the columns
+status, priority, title, address, function, owner and labels. Type a search in the box
+at the top (same syntax as `Search...`) and untick `Open items only` to see done items as
 well. Double-click a row to go to its address (an item without one opens for
 editing); right-click for `Go to Address`, `Edit...`, `Set Status`, `Delete...` and
 `Add General Item...`. Click a column header to sort by it (again to reverse; until
@@ -395,11 +395,11 @@ so menus can tell whether the list changed without reading it), `work_list.expor
 - An item changed by two analysts at the same time keeps one side's version when
   collaboration snapshots are merged (Binary Ninja merges per key, not per field);
   exchange JSON files with `Merge Changes...` to merge such items field by field.
-- `Undo` cannot revert a Work List change or the tag changes that go with it (see
+- `Undo` cannot revert a Work List change or a tag change made by Work List (see
   [Tags](#tags)).
 - `Merge Changes...` and `Restore Backup...` ask their questions between their steps
-  and then do their work in the command itself, with no background task, so Binary
-  Ninja waits until a merge of a large file or a restore of a large backup has
+  and do their work in the command itself, with no background task, so Binary Ninja
+  waits until a merge of a large file or a restore of a large backup has
   finished.
 - Reports list at most 2000 items, and the Merge Conflicts and Merge Preview reports
   at most 2000 conflicts or items per section; the counts include all of them.
