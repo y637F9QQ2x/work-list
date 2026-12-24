@@ -49,7 +49,7 @@ def items() -> list[WorkItem]:
     ]
 
 
-# ---------------------------------------------------------------------- JSON
+# JSON
 
 
 class TestJson:
@@ -82,7 +82,7 @@ class TestJson:
             to_json([make_item("a"), make_item("a")])
 
 
-# ----------------------------------------------------------------------- CSV
+# CSV
 
 
 class TestCsvRecords:
@@ -289,7 +289,7 @@ class TestCsvItems:
             to_csv([make_item("a"), make_item("a")])
 
 
-# ------------------------------------------------------------------ reports
+# Reports
 
 
 class TestMarkdown:
@@ -513,7 +513,7 @@ class TestReportsShownInTheUi:
             conflicts_to_markdown([], max_detail_chars=True)  # type: ignore[arg-type]
 
 
-# ------------------------------------------------- bounded scans of CSV input
+# Bounded scans of CSV input
 
 
 def _old_detect_delimiter(text: str) -> str:

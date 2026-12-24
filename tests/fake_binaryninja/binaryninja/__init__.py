@@ -84,7 +84,7 @@ __all__ = [
 ]
 
 
-# --------------------------------------------------------------------- enums
+# Enums
 # Only the members Work List uses.  Their names and numbers are the interface
 # constants of the public Binary Ninja Python API (``binaryninja.enums``, MIT
 # License, Copyright (c) Vector 35 Inc.), so that the plugin sees the same values;
@@ -166,7 +166,7 @@ class MetadataStoreFlag(enum.IntFlag):
     MetadataStoreMarksAnalysisChanged = 2
 
 
-# ------------------------------------------------------------------ UI state
+# UI state
 
 _ui_enabled = True
 main_thread_calls: list[Callable[[], Any]] = []
@@ -212,7 +212,7 @@ def is_main_thread() -> bool:
     return True
 
 
-# ------------------------------------------------------------- PluginCommand
+# PluginCommand
 
 
 class PluginCommand:
@@ -327,7 +327,7 @@ class PluginCommand:
         cls.registered.clear()
 
 
-# ------------------------------------------------------------------ Settings
+# Settings
 
 
 class Settings:
@@ -413,7 +413,7 @@ class Settings:
         cls.values.clear()
 
 
-# ----------------------------------------------------------- background tasks
+# Background tasks
 
 
 class BackgroundTask:
@@ -476,7 +476,7 @@ class BackgroundTaskThread(BackgroundTask):
         pass
 
 
-# --------------------------------------------------------------- interaction
+# Interaction
 
 _answers: dict[str, list[Any]] = {}
 interaction_calls: list[tuple[str, tuple[Any, ...]]] = []
@@ -607,7 +607,7 @@ def get_form_input(fields: list[Any], title: str) -> bool:
     return True
 
 
-# ------------------------------------------------------------- binary views
+# Binary views
 
 
 class FakeSegment:

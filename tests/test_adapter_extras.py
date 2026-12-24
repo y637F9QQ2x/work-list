@@ -25,7 +25,7 @@ def _placed(bv):
     return sorted(found, key=lambda entry: (entry[2], entry[0], entry[1] or 0, entry[3]))
 
 
-# ---------------------------------------------------------------- tag kinds
+# Tag kinds
 
 
 class TestTagPlacement:
@@ -89,7 +89,7 @@ class TestTagPlacement:
         assert _placed(view) == []
 
 
-# ------------------------------------------------------------------ rebasing
+# Rebasing
 
 
 class TestImageBase:
@@ -152,7 +152,7 @@ class TestImageBase:
         assert snapshot.items[0].addr == 0x10110
 
 
-# ------------------------------------------------------------------- backups
+# Backups
 
 
 class TestBackups:
@@ -218,7 +218,7 @@ class TestBackups:
         adapter._remove(view, "k")
 
 
-# ------------------------------------------------------------------ lookups
+# Lookups
 
 
 class TestLookups:
@@ -265,7 +265,7 @@ class TestLookups:
         assert adapter.navigate(object(), 1) is False
 
 
-# --------------------------------------------------------------------- files
+# Files
 
 
 class TestFileEncodings:

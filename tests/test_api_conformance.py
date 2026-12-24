@@ -244,7 +244,7 @@ def test_enum_values_match_the_real_api(name):
     assert {key: member.value for key, member in enum_class.__members__.items()} == real
 
 
-# ------------------------------------------------------------ plugin usage
+# Plugin usage
 
 
 def _top_level_names() -> set[str]:
@@ -365,7 +365,7 @@ def test_choice_labels_are_encoded_with_charmap():
     assert "charmap" in constants
 
 
-# ----------------------------------------------------------------- binaryninjaui
+# Binaryninjaui
 
 UI_NAMES = [
     "SidebarWidget",

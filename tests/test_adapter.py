@@ -22,7 +22,7 @@ def _store(*items):
     return WorkListStore(items, clock=Clock(), id_factory=Ids())
 
 
-# ------------------------------------------------------------- logging/locks
+# Logging/locks
 
 
 class TestLoggingAndLocks:
@@ -64,7 +64,7 @@ class TestLoggingAndLocks:
         assert adapter.session_lock(other) is not lock
 
 
-# ------------------------------------------------------------------ storage
+# Storage
 
 
 class TestStorage:
@@ -514,7 +514,7 @@ class TestUnreadableListsAreRemembered:
         assert outcomes["none"] > 200 and outcomes["list"] > 200
 
 
-# ---------------------------------------------------------------- locations
+# Locations
 
 
 class TestLocations:
@@ -602,7 +602,7 @@ class TestLocations:
         assert adapter.module_name(folder) == "db.bndb"  # a bare folder name is skipped
 
 
-# --------------------------------------------------------------------- tags
+# Tags
 
 
 def _our_tags(bv):
@@ -751,7 +751,7 @@ class TestTags:
         assert view.undo() is False
 
 
-# -------------------------------------------------------------------- files
+# Files
 
 
 class TestFiles:

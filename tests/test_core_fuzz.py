@@ -124,7 +124,7 @@ def _random_json_value(rng: random.Random, depth: int = 0):
     return {rng.choice(keys): _random_json_value(rng, depth + 1) for _ in range(rng.randint(0, 6))}
 
 
-# ------------------------------------------------------------- byte level
+# Byte level
 
 
 def test_fuzz_byte_reader():
@@ -172,7 +172,7 @@ def test_fuzz_decode_text():
         text.encode("utf-8", "surrogatepass")
 
 
-# ------------------------------------------------------------------ JSON
+# JSON
 
 _VALID_DOCUMENT = to_json(random_items(random.Random(7), 4)).encode("utf-8")
 _VALID_V1 = json.dumps(
@@ -288,7 +288,7 @@ def test_fuzz_from_dict_and_v1_upgrade():
             pass
 
 
-# ------------------------------------------------------------------- CSV
+# CSV
 
 _VALID_CSV = to_csv(random_items(random.Random(11), 4)).encode("utf-8")
 
@@ -323,7 +323,7 @@ def test_fuzz_load_csv_mutations(strict):
     assert accepted > 0
 
 
-# --------------------------------------------------- stored indexes, queries
+# Stored indexes, queries
 
 
 def test_fuzz_export_index():
@@ -465,7 +465,7 @@ def test_fuzz_query():
     assert accepted > 0
 
 
-# ------------------------------------------------------------ validators
+# Validators
 
 
 @pytest.mark.parametrize(
@@ -487,7 +487,7 @@ def test_fuzz_validators(parser):
             assert normalize_timestamp(result) == result and len(result) == 20
 
 
-# ------------------------------------------------------------ round trips
+# Round trips
 
 
 def test_fuzz_round_trips():
@@ -513,7 +513,7 @@ def test_fuzz_item_construction_is_idempotent():
         assert WorkItem(**{name: getattr(item, name) for name in item.to_dict()}) == item
 
 
-# ------------------------------------------------------------------ merge
+# Merge
 
 
 def _content(items):
@@ -566,7 +566,7 @@ def test_fuzz_merge_properties():
     assert conflicts_to_markdown(result.conflicts)
 
 
-# ------------------------------------------------------------------ store
+# Store
 
 
 def test_fuzz_store_operations_against_a_model():

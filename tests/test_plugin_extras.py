@@ -46,7 +46,7 @@ def _preview():
     return next(report for report in reversed(bn.reports) if report["title"] == "Work List: Merge Preview")
 
 
-# ------------------------------------------------------------ rebased views
+# Rebased views
 
 
 class TestMergeAfterARebase:
@@ -122,7 +122,7 @@ class TestMergeAfterARebase:
         assert stored(view).get("x").title == "X"
 
 
-# ------------------------------------------------------ functions follow addresses
+# Functions follow addresses
 
 
 class TestFunctionsFollowAddresses:
@@ -193,7 +193,7 @@ class TestFunctionsFollowAddresses:
         assert stored(view).get("n4").func_addr is None  # the file said: no function
 
 
-# ------------------------------------------------- prompts name the item
+# Prompts name the item
 
 
 class TestPromptsNameTheItem:
@@ -231,7 +231,7 @@ class TestPromptsNameTheItem:
         assert form_calls()[1][0] == "Work List: Edit Item a1"
 
 
-# ---------------------------------------------------------- tags and undo
+# Tags and undo
 
 
 class TestTagsAndUndo:
@@ -282,7 +282,7 @@ class TestTagsAndUndo:
         assert plugin._first_tag_check(view) is False
 
 
-# ------------------------------------------------------- backup descriptions
+# Backup descriptions
 
 
 class TestBackupLabels:
@@ -310,7 +310,7 @@ class TestBackupLabels:
         assert choice_calls()[0][2] == ["Backup 1 (newest): 0 items", "Backup 2: 0 items"]
 
 
-# ------------------------------------------------------------ merge reports
+# Merge reports
 
 
 class TestLargeMerges:

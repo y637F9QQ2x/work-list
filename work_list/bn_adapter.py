@@ -177,7 +177,7 @@ class SyncCancelled(WorkListError):
     """The user cancelled a running tag synchronisation."""
 
 
-# -------------------------------------------------------------------- logging
+# Logging
 
 
 class _ModuleLogger:
@@ -246,7 +246,7 @@ def _bounded_put(cache: dict[int, Any], session: int, value: Any) -> None:
     cache[session] = value
 
 
-# ------------------------------------------------------------------- metadata
+# Metadata
 
 
 class _Unreadable:
@@ -368,8 +368,8 @@ class _Layout:
 def _metadata_keys(bv: Any) -> list[str] | None:
     """Every metadata key of the view, read without converting any value (None: not possible).
 
-    ``BinaryView.metadata`` converts every stored value to Python - the backups,
-    the remembered exports and the metadata of other plugins included - so the
+    ``BinaryView.metadata`` converts every stored value to Python (the backups,
+    the remembered exports and the metadata of other plugins included), so the
     keys are listed from the native key/value store instead (iterating a
     dictionary ``Metadata`` yields its keys only).
     """
@@ -528,7 +528,7 @@ def _assembled(bv: Any, layout: _Layout, base: int | None) -> tuple[Assembled, I
     return result, index_ids, index_error
 
 
-# -------------------------------------------------------------------- backups
+# Backups
 
 
 def _backup_entries(bv: Any) -> list[BackupInfo]:
@@ -653,7 +653,7 @@ def describe_backups(bv: Any) -> list[tuple[str, Any, BackupInfo | None]]:
     return [(key, value, known.get(value_digest(value))) for key, value in list_backups(bv)]
 
 
-# --------------------------------------------------------------- the list
+# The list
 
 
 def _first_report(bv: Any, raw: Any) -> bool:
@@ -1148,7 +1148,7 @@ def peek(bv: Any) -> Snapshot | None:
     return _remember(bv, layout, result, token, base)
 
 
-# --------------------------------------------------------------- merge bases
+# Merge bases
 
 
 def _entries(bv: Any) -> list[ExportEntry]:
@@ -1256,7 +1256,7 @@ def relocate_incoming(bv: Any, result: LoadResult) -> tuple[list[WorkItem], int 
     return moved.items, stored
 
 
-# ------------------------------------------------------------------ locations
+# Locations
 
 
 def _start_of(func: Any) -> int | None:
@@ -1456,7 +1456,7 @@ def navigate(bv: Any, addr: int) -> bool:
         return False
 
 
-# ----------------------------------------------------------------------- tags
+# Tags
 
 
 @dataclass(frozen=True)
@@ -1639,7 +1639,7 @@ def sync_tags(
     return TagSyncSummary(added=added, removed=removed, unchanged=unchanged, skipped=skipped)
 
 
-# ---------------------------------------------------------------------- files
+# Files
 
 
 def read_file_bytes(path: str, limit: int = MAX_INPUT_BYTES) -> bytes:

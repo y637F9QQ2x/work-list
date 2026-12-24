@@ -107,7 +107,7 @@ def relocate(items: Iterable[WorkItem], delta: int) -> list[WorkItem]:
     return result
 
 
-# ------------------------------------------------------------- base selection
+# Base selection
 
 
 @dataclass(frozen=True)
@@ -270,7 +270,7 @@ def common_shift(first: Iterable[WorkItem], second: Iterable[WorkItem]) -> int |
     return found
 
 
-# --------------------------------------------------------- partial columns
+# Partial columns
 
 
 def complete_partial(
@@ -345,7 +345,7 @@ def follow_functions(
     return result
 
 
-# ------------------------------------------------------------- export index
+# Export index
 
 
 ORIGINS = ("export", "merge")

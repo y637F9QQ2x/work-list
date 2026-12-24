@@ -96,7 +96,7 @@ Clock = Callable[[], str]
 IdFactory = Callable[[], str]
 
 
-# ------------------------------------------------------------------- results
+# Results
 
 
 @dataclass(frozen=True)
@@ -156,7 +156,7 @@ class _Diagnostics:
         return list(self._messages)
 
 
-# ------------------------------------------------------------ filter / sort
+# Filter / sort
 
 
 def _member_set(enum_type: Any, value: Any, name: str) -> frozenset[Any] | None:
@@ -370,7 +370,7 @@ class Sort:
         return result
 
 
-# --------------------------------------------------------------------- store
+# Store
 
 
 class WorkListStore:
@@ -679,7 +679,7 @@ def _build_index(items: Iterable[WorkItem], limit: int) -> dict[str, WorkItem]:
     return index
 
 
-# ------------------------------------------------------------------ encoding
+# Encoding
 
 
 def _header_value(name: str, value: Any) -> Any:
@@ -760,7 +760,7 @@ def encode_document(
     return text
 
 
-# ------------------------------------------------------------------ decoding
+# Decoding
 
 _DEPTH_WINDOW = 1 << 20
 """Characters one regular expression or ``find`` call of :func:`_check_depth` examines at most."""

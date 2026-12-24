@@ -137,7 +137,7 @@ class _Busy(Exception):
     """Another Work List operation holds the session lock."""
 
 
-# -------------------------------------------------------------------- helpers
+# Helpers
 
 
 def _ui_enabled() -> bool:
@@ -550,7 +550,7 @@ def _items_of_function(store: WorkListStore, func: Any) -> list[WorkItem]:
     return store.in_function(int(func.start), adapter.function_ranges(func))
 
 
-# ----------------------------------------------------------------- item form
+# Item form
 
 _TITLE_PROMPT = "Title (required)"
 _ADDRESS_PROMPT = "Address (hex or symbol, empty for none)"
@@ -660,7 +660,7 @@ def _check_new(addr: int | None, func_addr: int | None) -> Callable[[_Form], dic
     return check
 
 
-# ------------------------------------------------------------------ commands
+# Commands
 
 
 def _hint_tags(bv: Any) -> None:
@@ -897,7 +897,7 @@ def refresh_function_links(bv: Any) -> None:
     _start(lambda lock: _RefreshLinksTask(bv, lock), bv)
 
 
-# --------------------------------------------------------------- navigation
+# Navigation
 
 
 def _go(bv: Any, item: WorkItem, title: str) -> None:
@@ -937,7 +937,7 @@ def previous_open_item(bv: Any, addr: int) -> None:
     _step(bv, addr, False, "Previous Open Item")
 
 
-# ------------------------------------------------------------------- reports
+# Reports
 
 
 def _show_markdown(bv: Any, title: str, markdown: str, text: str) -> None:
@@ -1148,7 +1148,7 @@ def show_label_items(bv: Any) -> None:
     _run_query(bv, build_query(labels=[label]))
 
 
-# ---------------------------------------------------------- background tasks
+# Background tasks
 
 
 class _LockedTask(bn.BackgroundTaskThread):
@@ -1455,7 +1455,7 @@ def _export_command(fmt: _ExportFormat) -> Callable[[Any], None]:
 
 EXPORT_COMMANDS = {fmt.name: _export_command(fmt) for fmt in _FORMATS}
 
-# ------------------------------------------------------ import, merge, backup
+# Import, merge, backup
 
 _IMPORT_FILTER = "Work List files (*.json *.csv);;All Files (*)"
 
@@ -1815,7 +1815,7 @@ def restore_backup(bv: Any) -> None:
     _message(bv, "Restore Backup", text)
 
 
-# ------------------------------------------------------------------ validity
+# Validity
 
 
 @_guard
@@ -1860,7 +1860,7 @@ def _has_items_in_function(bv: Any, func: Any) -> bool:
     return snapshot.has_function(int(func.start)) or snapshot.has_address_in(adapter.function_ranges(func))
 
 
-# --------------------------------------------------------------- the sidebar
+# The sidebar
 
 SIDEBAR_COLUMNS = ("Status", "Priority", "Title", "Address", "Function", "Owner", "Labels")
 
@@ -2254,7 +2254,7 @@ def _register_sidebar() -> bool:
     return True
 
 
-# -------------------------------------------------------------- registration
+# Registration
 
 Command = tuple[str, str, str, Callable[..., None], Any]
 

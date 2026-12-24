@@ -36,7 +36,7 @@ from work_list.core.reader import decode_text, decode_text_detailed
 from work_list.core.store import Filter, WorkListStore, decode_document, encode_document, load_document_object
 
 
-# ------------------------------------------------------------------ models
+# Models
 
 
 class TestSpreadsheetTimestamps:
@@ -97,7 +97,7 @@ class TestLabelsAndAddresses:
         assert relocate_address(0x10, -0x20) == MAX_ADDRESS - 0xF
 
 
-# ------------------------------------------------------------------ reader
+# Reader
 
 
 class TestEncodingFallback:
@@ -120,7 +120,7 @@ class TestEncodingFallback:
             decode_text(b"\xe9")
 
 
-# --------------------------------------------------------------------- CSV
+# CSV
 
 
 class TestSpreadsheetCsv:
@@ -182,7 +182,7 @@ class TestSpreadsheetCsv:
         assert from_csv(to_csv([item])) == [item]
 
 
-# ---------------------------------------------------------------- documents
+# Documents
 
 
 class TestDocumentHeader:
@@ -222,7 +222,7 @@ class TestDocumentHeader:
         assert result.image_base is None and result.revision is None
 
 
-# ------------------------------------------------------------------- store
+# Store
 
 
 class TestStoreQueries:
@@ -276,7 +276,7 @@ class TestStoreQueries:
             Filter(function=5)
 
 
-# ------------------------------------------------------------------- merge
+# Merge
 
 
 class TestMergeLocationAndLabels:
@@ -327,7 +327,7 @@ class TestMergeLocationAndLabels:
             three_way_merge(base, local, remote, resolutions={"a": "sideways"})
 
 
-# ----------------------------------------------------------------- reports
+# Reports
 
 
 class TestFieldResolutions:

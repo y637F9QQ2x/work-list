@@ -52,7 +52,7 @@ def _value(**document):
     return json.dumps(document)
 
 
-# ------------------------------------------------------------------- items
+# Items
 
 
 class TestItemValues:
@@ -119,7 +119,7 @@ class TestItemValues:
         assert wrapped.addr == (0x10 - 0x100) % (1 << 64)  # modulo 2**64, like a rebase
 
 
-# ------------------------------------------------------------------- index
+# Index
 
 
 class TestIndex:
@@ -213,7 +213,7 @@ class TestValueLimits:
         assert decode_item(text.ljust(MAX_ITEM_VALUE_LENGTH), item.id).item == item  # exactly at the limit
 
 
-# ---------------------------------------------------------------- assembly
+# Assembly
 
 
 class TestAssemble:
@@ -274,7 +274,7 @@ class TestAssemble:
         assert result.unreadable == {"a": "a work list holds at most 2 items"} and "a" not in result.stored
 
 
-# -------------------------------------------------------------------- saving
+# Saving
 
 
 def _apply(values, plan):
@@ -358,7 +358,7 @@ class TestPlanSave:
             assert plan_save(items, again.stored, index, base).empty
 
 
-# -------------------------------------------------------------------- backups
+# Backups
 
 
 class TestBackupDocument:
@@ -627,7 +627,7 @@ class TestBackupIndex:
         assert len(remember_backup(many, new, [entry.digest for entry in many])) == backups_module.MAX_BACKUP_ENTRIES
 
 
-# ---------------------------------------------------------------------- fuzz
+# Fuzz
 
 
 def _mutations(rng, text):

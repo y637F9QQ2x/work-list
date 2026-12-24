@@ -50,7 +50,7 @@ def store(clock: Clock, ids: Ids) -> WorkListStore:
     return WorkListStore(clock=clock, id_factory=ids)
 
 
-# ----------------------------------------------------------------------- CRUD
+# CRUD
 
 
 class TestCrud:
@@ -263,7 +263,7 @@ class TestCrud:
         assert store.counts() == {Status.TODO: 1, Status.IN_PROGRESS: 0, Status.DONE: 2, Status.WONTFIX: 0}
 
 
-# ------------------------------------------------------------- filter / sort
+# Filter / sort
 
 
 @pytest.fixture
@@ -430,7 +430,7 @@ class TestSort:
         assert _ids(Sort("title", True).apply(items)) == ["x1", "x2", "x3"]
 
 
-# ---------------------------------------------------------------- documents
+# Documents
 
 
 class TestDocuments:
@@ -654,7 +654,7 @@ class TestJsonHardening:
             parse_json(b"{}")  # type: ignore[arg-type]
 
 
-# ----------------------------------------------------------------- migration
+# Migration
 
 V1_DOCUMENT = {
     "version": 1,
@@ -827,7 +827,7 @@ class TestMigration:
             decode_document('{"version": "1", "items": []}')
 
 
-# ---------------------------------------------------- bounded C-level calls
+# Bounded C-level calls
 
 # The depth check as it was before it scanned in windows: two re.sub calls over the
 # whole text (the reference for the windowed scan).

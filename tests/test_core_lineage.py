@@ -278,7 +278,7 @@ class TestExportIndex:
         assert [entry.revision for entry in entries] == ["b" * 32, "a" * 32] and dropped == []
 
 
-# ----------------------------------------------------------- rebased views
+# Rebased views
 
 
 class TestFilesWithoutAnImageBase:

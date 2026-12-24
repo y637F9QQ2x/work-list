@@ -131,7 +131,7 @@ def _object(raw: Any, what: str, expected_format: str, max_length: int) -> dict[
     return data
 
 
-# ------------------------------------------------------------------- items
+# Items
 
 
 def encode_item(item: WorkItem, image_base: int | None = None) -> str:
@@ -166,7 +166,7 @@ def decode_item(raw: Any, expected_id: str | None = None) -> StoredItem:
     return StoredItem(item, base)
 
 
-# ------------------------------------------------------------------- index
+# Index
 
 
 def encode_index(ids: Iterable[str]) -> str:
@@ -221,7 +221,7 @@ def decode_index(raw: Any) -> IndexIds:
     return result
 
 
-# ---------------------------------------------------------------- assembly
+# Assembly
 
 
 @dataclass(frozen=True)
@@ -309,7 +309,7 @@ def assemble(
     return Assembled(items, stored, unreadable, tuple(newer), tuple(moved))
 
 
-# -------------------------------------------------------------------- saving
+# Saving
 
 
 @dataclass(frozen=True)
@@ -361,7 +361,7 @@ def plan_save(
     return SavePlan(writes, removals, index)
 
 
-# -------------------------------------------------------------------- backups
+# Backups
 
 
 def _plain(value: Any, depth: int = 0, inexact: list[None] | None = None) -> Any:

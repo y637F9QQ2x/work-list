@@ -97,7 +97,7 @@ def choice_calls():
     return [call[1] for call in bn.interaction_calls if call[0] in ("get_choice_input", "get_large_choice_input")]
 
 
-# ------------------------------------------------------------------- adding
+# Adding
 
 
 class TestAdding:
@@ -209,7 +209,7 @@ class TestAdding:
         assert [addr for addr, _ in our_tags(view)] == [0x400110, 0x400120, 0x400210, 0x400300]
 
 
-# ------------------------------------------------------------------ editing
+# Editing
 
 
 class TestEditing:
@@ -539,7 +539,7 @@ class TestEditing:
         assert "Every work item already has the right function." in last_box()["text"]
 
 
-# --------------------------------------------------------------- navigation
+# Navigation
 
 
 class TestNavigation:
@@ -587,7 +587,7 @@ class TestNavigation:
         assert "no open work item has an address" in last_box()["text"]
 
 
-# ------------------------------------------------------------------ reports
+# Reports
 
 
 class TestReports:
@@ -868,7 +868,7 @@ class TestReports:
         assert "Warning: 1 stored work item cannot be read" in bn.reports[-1]["plaintext"]
 
 
-# --------------------------------------------------------------- tags/tasks
+# Tags/tasks
 
 
 class TestBackgroundCommands:
@@ -1257,7 +1257,7 @@ class TestBackupFailuresChangeNothing:
         assert not adapter.session_lock(view).locked()
 
 
-# ----------------------------------------------------------- import / merge
+# Import / merge
 
 
 def _write(tmp_path, name, text):
@@ -1630,7 +1630,7 @@ class TestRestoreBackup:
         assert "1 item differ from the list and were left as they are." in last_box()["text"]
 
 
-# ---------------------------------------------------------------- sidebar
+# Sidebar
 
 
 class TestSidebarRows:
@@ -1714,7 +1714,7 @@ class TestSidebarRows:
         assert plugin._register_sidebar() is False  # no binaryninjaui module outside the UI
 
 
-# ---------------------------------------------------------- helpers/guards
+# Helpers/guards
 
 
 class TestGuardsAndHelpers:

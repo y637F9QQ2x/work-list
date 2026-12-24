@@ -102,7 +102,7 @@ def _items(items: Iterable[WorkItem]) -> list[WorkItem]:
     return list(_build_index(items, MAX_ITEMS).values())
 
 
-# ---------------------------------------------------------------------- JSON
+# JSON
 
 
 def to_json(
@@ -134,7 +134,7 @@ def from_json(data: Any, *, strict: bool = True) -> list[WorkItem]:
     return load_json(data, strict=strict).items
 
 
-# ----------------------------------------------------------------------- CSV
+# CSV
 
 
 def guard_cell(value: str) -> str:
@@ -462,7 +462,7 @@ def from_csv(
     return load_csv(data, formula_guard=formula_guard, strict=strict, id_factory=id_factory).items
 
 
-# ------------------------------------------------------------------ reports
+# Reports
 
 
 def _md(text: str) -> str:

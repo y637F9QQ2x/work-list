@@ -131,7 +131,7 @@ def describe(value: Any, limit: int = 40) -> str:
     return f"a value of type {type(value).__name__}"
 
 
-# --------------------------------------------------------------------- enums
+# Enums
 
 
 def _enum_key(text: str) -> str:
@@ -235,7 +235,7 @@ _PRIORITY_RANK = MappingProxyType({member: index for index, member in enumerate(
 _PRIORITY_KEYS = MappingProxyType({member.value: member for member in Priority})
 
 
-# --------------------------------------------------------------- timestamps
+# Timestamps
 
 
 def _format_moment(moment: datetime) -> str:
@@ -359,7 +359,7 @@ def timestamp_from_epoch(seconds: Any) -> str:
     return _format_moment(_UTC_EPOCH + timedelta(seconds=seconds))
 
 
-# ---------------------------------------------------------------- addresses
+# Addresses
 
 
 def validate_address(value: Any, field_name: str = "address") -> int | None:
@@ -405,7 +405,7 @@ def format_address(value: int | None) -> str:
     return "" if value is None else f"{value:#x}"
 
 
-# --------------------------------------------------------------------- text
+# Text
 
 
 def validate_id(value: Any) -> str:
@@ -526,7 +526,7 @@ def parse_labels(text: Any) -> Labels:
     return normalize_labels(part for part in parts if part)
 
 
-# ---------------------------------------------------------------- work item
+# Work item
 
 
 @dataclass(frozen=True)
