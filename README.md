@@ -1,22 +1,20 @@
 # Work List
 
-Structured analysis TODO tracker in BNDB.
-
-Work List keeps a list of work items - things still to analyse, verify, rename or
-document - inside the Binary Ninja database. Each item can point at an address and
+Work List keeps a list of work items (things still to analyse, verify, rename or
+document) inside the Binary Ninja database. Each item can point at an address and
 its function, so the list travels with the `.bndb` file and every item leads back to
 the code it is about.
 
 ## Installation
 
-- **Extension Manager:** `Plugins > Manage Extensions`, search for `Work List` and
-  install it (once it is listed there).
-- **Manually:** clone or unpack this repository into the Binary Ninja user plugin
-  folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+Install Work List from the Extension Manager (`Plugins > Manage Extensions`, search
+for `Work List`) once it is listed there. To install it by hand, clone or unpack this
+repository into the Binary Ninja user plugin folder (`Plugins > Open Plugin Folder...`)
+and restart Binary Ninja:
 
-  ```
-  git clone https://github.com/y637F9QQ2x/work-list
-  ```
+```
+git clone https://github.com/y637F9QQ2x/work-list
+```
 
 The folder name does not matter. Work List requires Binary Ninja build 10601 or newer
 with Python 3 (3.10 or newer); there are no dependencies beyond the Python standard
@@ -24,13 +22,12 @@ library.
 
 ## Where to find it
 
-- **Menus:** every command is under **Plugins > Work List** in the main menu and in
-  the right-click menu of the disassembly, graph, IL and linear views.
-- **Command palette and keys:** all commands can be run from the command palette
-  (`Ctrl+P` / `Cmd+P`) and bound to keys in the Keybindings preferences (for example
-  `Work List\Next Open Item`).
-- **Sidebar:** the **Work List** sidebar (checklist icon, right side) shows the list
-  as a table that stays up to date (see [Sidebar](#sidebar)).
+Every command is under `Plugins > Work List` in the main menu and in the right-click
+menu of the disassembly, graph, IL and linear views. The commands can also be run
+from the command palette (`Ctrl+P` / `Cmd+P`) and bound to keys in the Keybindings
+preferences (for example `Work List\Next Open Item`). The `Work List` sidebar
+(checklist icon, right side) shows the list as a table that stays up to date (see
+[Sidebar](#sidebar)).
 
 Commands only appear where they can do something: `Edit Item Here...`,
 `Set Status Here...` and `Delete Item Here...` need an item at the address or in the
@@ -64,7 +61,7 @@ Saving an edit that changes nothing does not touch the item or its `Updated` tim
 
 ## Commands
 
-**Adding and editing**
+### Adding and editing
 
 - `Add Item Here...` (address) opens a form with title, status, priority, owner,
   labels (comma-separated) and notes. The item gets the address and the start of the
@@ -80,7 +77,7 @@ Saving an edit that changes nothing does not touch the item or its `Updated` tim
   and the status question, the delete confirmation and the edit form's title say so
   when the item was found in the function rather than at the address.
 - `Edit Item...`, `Set Status...` and `Delete Item...` let you choose from the whole
-  list. The edit form also has an **Address** field: type another address (hex, a
+  list. The edit form also has an `Address` field: type another address (hex, a
   symbol or an expression such as `main+0x10`, as in Binary Ninja's Go To dialog) to
   move the item (its function follows), or clear it to make it a general item. The
   item keeps its id and history.
@@ -100,7 +97,7 @@ for confirmation; deleted items cannot be brought back with Undo.
 
 New items get the owner and priority from the settings below.
 
-**Finding items**
+### Finding items
 
 - `Go to Item...` navigates to a chosen item; `Next Open Item` and
   `Previous Open Item` (address) go to the next or previous address with an open item
@@ -115,15 +112,14 @@ New items get the owner and priority from the settings below.
   `binaryninja://?expr=` links, which Binary Ninja reports open in the view; addresses
   inside a function also show `function+offset`, data addresses their symbol, and
   hexadecimal addresses mentioned in notes are linked below the notes. Items without
-  a recorded function show the function that contains their address. Reports list at
-  most 2000 items (the summary counts all of them; narrow the report with a search,
-  or export the list). An empty report says why (for example "No open work items.
-  (3 items done or won't fix.)").
+  a recorded function show the function that contains their address. Report sizes
+  are capped (see [Limitations](#limitations)). An empty report says why (for
+  example "No open work items. (3 items done or won't fix.)").
 - `Search...` takes words and field criteria, see [Search syntax](#search-syntax).
   `Filter...` asks for status, priority, owner, labels, function name and words in a
   form and shows the equivalent search in the report title.
 
-**Tags**
+### Tags
 
 - Open items are marked with a tag of the type "Work List" at their address (text such
   as `To do, High: Check key schedule [1a2b3c4d]`). Inside a function the tag is an
@@ -141,7 +137,7 @@ New items get the owner and priority from the settings below.
   valid in the view are skipped. The command runs as a cancellable background task;
   cancelling it reverts the changes it made.
 
-**Export, import and merge**
+### Export, import and merge
 
 - `Plugins > Work List > Export > CSV...`, `Plugins > Work List > Export > JSON...` and
   `Plugins > Work List > Export > Markdown...` write the whole list to a file (in a
@@ -149,7 +145,7 @@ New items get the owner and priority from the settings below.
   renamed, so cancelling or a failed write leaves an existing file as it was). A new
   file gets the usual permissions (the umask applies on Linux and macOS); a file that
   is replaced keeps its permissions. An export never changes what a later merge treats
-  as deleted: CSV and JSON exports are only *remembered* as possible merge bases (see
+  as deleted: CSV and JSON exports are only remembered as possible merge bases (see
   [Merging](#merging)); a list too large to be remembered is still exported, and the
   message says so.
 - `Import Items...` reads a Work List JSON or CSV file and adds the items whose ids are
@@ -172,15 +168,16 @@ refused with a message; they can be run again when it has finished.
 
 ## Sidebar
 
-The Work List sidebar shows the items of the current file in a table (status,
-priority, title, address, function, owner, labels). Type a search in the box at the
-top (same syntax as `Search...`) and untick **Open items only** to see done items as
+The sidebar table has one row per item of the current file, with the columns status,
+priority, title, address, function, owner and labels. Type a search in the box at the
+top (same syntax as `Search...`) and untick `Open items only` to see done items as
 well. Double-click a row to go to its address (an item without one opens for
-editing); right-click for **Go to Address**, **Edit...**, **Set Status**,
-**Delete...** and **Add General Item...**. Click a column header to sort by it
-(again to reverse; until then the table is in report order). The table follows changes made by commands, scripts or other
-windows within about two seconds. Updates keep the selected item and the scroll position,
-and the table is only rebuilt when the rows it shows changed.
+editing); right-click for `Go to Address`, `Edit...`, `Set Status`, `Delete...` and
+`Add General Item...`. Click a column header to sort by it (again to reverse; until
+then the table is in report order). The table follows changes made by commands,
+scripts or other windows within about two seconds. Updates keep the selected item
+and the scroll position, and the table is only rebuilt when the rows it shows
+changed.
 
 ## Search syntax
 
@@ -203,7 +200,7 @@ taken literally. A word with a colon whose prefix is not one of these names (suc
 
 ## File formats
 
-**JSON** is the format the list is stored in:
+JSON is the format the list is stored in:
 `{"format": "work-list", "schema": 2, "items": [...]}`, one object per item with the
 fields `id`, `title`, `addr`, `func_addr` (integers or `null`), `status`, `priority`,
 `owner`, `labels`, `notes`, `created` and `updated`. The header may also contain
@@ -211,7 +208,7 @@ fields `id`, `title`, `addr`, `func_addr` (integers or `null`), `status`, `prior
 of an exported list) and `base_revision` (the revision of the list the exporting copy
 last merged); readers that do not know them ignore them. Exports are indented UTF-8.
 
-**CSV** follows RFC 4180: a header row with the same column names, comma separators,
+CSV files follow RFC 4180: a header row with the same column names, comma separators,
 CRLF line ends and quoted fields where needed. Addresses are written as `0x...` and
 labels are joined with `;`. Files are written in UTF-8 with a byte order mark so that
 spreadsheet applications detect the encoding. Cells that a spreadsheet would treat as
@@ -229,15 +226,15 @@ columns are ignored. Files saved again by a spreadsheet are understood:
 - semicolon- or tab-separated files (detected from the header line);
 - files in the system code page instead of UTF-8 (for example Excel's
   "CSV (Comma delimited)" on Japanese or Western Windows): they are read with the
-  system code page, else as Windows-1252, and the message says so - check the
-  non-ASCII text;
+  system code page, else as Windows-1252, and the message says so (check the
+  non-ASCII text of such a file);
 - timestamps as spreadsheets write them: `2026/01/31 12:00`, `2026.01.31`,
   `1/31/2026 1:05 PM`, `31.01.2026 12:00:30`, ISO 8601 without seconds or with a UTC
   offset (`Z`, `+02:00`, `-0500`; none means UTC). A date such as `1/2/2026`, where
   day and month cannot be told apart, and any other unreadable timestamp is treated as
   unknown (with a warning) instead of rejecting the row.
 
-**Markdown** exports contain the same report as `Show Work List` (all items), without
+Markdown exports contain the same report as `Show Work List` (all items), without
 links. They cannot be imported.
 
 Imported JSON files may be UTF-8 (with or without byte order mark), UTF-16 or UTF-32
@@ -247,7 +244,7 @@ them in the log.
 ## Merging
 
 `Merge Changes...` merges the changes made in another copy of the list, matching items
-by id against a base - the common ancestor of both lists. Work List remembers the last
+by id against a base (the common ancestor of both lists). Work List remembers the last
 eight lists it exported as CSV or JSON and the last file it merged, and picks the base
 the incoming file descends from:
 
@@ -286,10 +283,9 @@ first. When deciding for each conflict, every question but the last also offers 
 keep your version, or take the file's, for that conflict and all remaining ones.
 Before anything changes, the Merge Preview report lists the items that will be added,
 changed (with the changed fields) or removed, and the confirmation names the removed
-items and the base that was used. Like the other reports, both reports list at most
-2000 conflicts or items per section (the counts include all of them). The list before
-the merge is kept as a backup (`Restore Backup...` brings it back). After a merge, the merged file becomes the
-base that the next JSON exports name in `base_revision`.
+items and the base that was used. The list before the merge is kept as a backup
+(`Restore Backup...` brings it back). After a merge, the merged file becomes the base
+that the next JSON exports name in `base_revision`.
 
 The merge works best when two copies exchange JSON files back and forth: export, let
 the other side merge and continue, merge their export, and so on. Copies opened at
@@ -328,7 +324,7 @@ the function containing `addr`, owner and priority to the settings.
 
 ## Settings
 
-The settings are in **Settings > Work List**.
+The settings are in `Settings > Work List`.
 
 | Setting | Title | Default | Meaning |
 |---|---|---|---|
@@ -337,7 +333,7 @@ The settings are in **Settings > Work List**.
 | `work_list.tagOpenItems` | Update Tags Automatically | on | Keep the "Work List" tags at the addresses of open items up to date after every change (not part of the undo history). |
 | `work_list.csvFormulaGuard` | Protect CSV Cells From Formula Evaluation | on | Add (on export) and remove (on import) the apostrophe in front of CSV cells that could be evaluated as formulas. |
 
-## Storage and robustness
+## Storage and error handling
 
 The list is stored in the metadata of the view the command runs on (normally the
 analysis view), so it is saved with the database. Every item is one JSON value under
@@ -346,9 +342,9 @@ the key `work_list.item.<id>` (with the image base its addresses refer to), and
 the items it changed (plus the order when items were added, deleted or reordered), so
 database snapshots grow by the changed items only. Reading the list lists the metadata
 keys without converting their values and then reads only the item values, so backups,
-remembered exports and other plugins' metadata do not slow the commands down. Other keys: `work_list.revision` (a
-token rewritten by every save that changed something, so menus can tell whether the
-list changed without reading it), `work_list.exports` and
+remembered exports and other plugins' metadata do not slow the commands down. Other
+keys: `work_list.revision` (a token rewritten by every save that changed something,
+so menus can tell whether the list changed without reading it), `work_list.exports` and
 `work_list.export.<revision>` (the remembered exports and merged files, whole lists),
 `work_list.base` (a merge base in an older single-document layout, still read),
 `work_list.document.backup` with `.1` to `.7` (backups, newest first) and
@@ -375,8 +371,8 @@ list changed without reading it), `work_list.exports` and
   (the log says so); an item is saved at the current base the next time it changes.
 - If stored items cannot be read (or were written by a newer Work List), the readable
   items are used, and a message box (once per session) and a warning line in every
-  report say so. The values that cannot be read are left unchanged in the database -
-  no save overwrites or removes them - and a copy is kept as a backup. A list stored
+  report say so. The values that cannot be read are left unchanged in the database
+  (no save overwrites or removes them), and a copy is kept as a backup. A list stored
   as one document that cannot be read completely is copied to a backup before it is
   replaced. Lists replaced by a merge, a clean-up or a restore are backed up as well
   (when that backup cannot be made, the list is left as it is and the command says
@@ -386,9 +382,7 @@ list changed without reading it), `work_list.exports` and
 - Input is limited to 64 MiB, 100000 items, a JSON nesting depth of 32, 24-digit
   integers, 64 CSV columns and 65536 characters per CSV field (stored lists of exports
   and backups to 1 MiB); duplicate JSON keys, `NaN` and `Infinity` are rejected.
-  Invalid input produces an error message, not a crash. Reports show at most 2000
-  characters of each item's notes and stop adding notes after about two million
-  characters (the export keeps everything).
+  Invalid input produces an error message, not a crash.
 - Commands that change the list hold a per-file lock; a second command started while
   one is running is refused with a message.
 - Choice lists with characters outside Latin-1 (Japanese, Chinese, Cyrillic titles...)
@@ -401,16 +395,17 @@ list changed without reading it), `work_list.exports` and
 - An item changed by two analysts at the same time keeps one side's version when
   collaboration snapshots are merged (Binary Ninja merges per key, not per field);
   exchange JSON files with `Merge Changes...` to merge such items field by field.
-- Work List changes, and the tag changes Work List makes, are not part of Binary
-  Ninja's undo history.
+- `Undo` cannot revert a Work List change or the tag changes that go with it (see
+  [Tags](#tags)).
 - `Merge Changes...` and `Restore Backup...` ask their questions between their steps
-  and do their work in the command itself rather than in a background task, so
-  merging a very large file or restoring a very large backup makes Binary Ninja wait
-  until they have finished.
-- Reports list at most 2000 items and shorten long notes (see above); export the list
-  to read everything. Markdown exports cannot be imported.
-- CSV files carry no image base: use JSON between copies loaded at different image
-  bases (see [Merging](#merging)).
+  and then do their work in the command itself, with no background task, so Binary
+  Ninja waits until a merge of a large file or a restore of a large backup has
+  finished.
+- Reports list at most 2000 items, and the Merge Conflicts and Merge Preview reports
+  at most 2000 conflicts or items per section; the counts include all of them.
+  Reports also show at most 2000 characters of each item's notes and stop adding
+  notes after about two million characters. To read everything, narrow the report
+  with a search or export the list: exports keep every item and all notes.
 
 ## Prior art
 
